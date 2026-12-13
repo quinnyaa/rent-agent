@@ -3,7 +3,7 @@ import { rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { analyzePhotos, analyzeText, type PriceChange } from './analyze/index.ts';
+import { analyzePhotos, analyzeText, isUnfurnished, type PriceChange } from './analyze/index.ts';
 import { PhotoResultSchema, TextResultSchema, type PhotoResult, type TextResult } from './analyze/schemas.ts';
 import { getCity } from './cities.ts';
 import { ClaudeAuthError, ClaudeLimitError, claudeAuthFailed, claudeLimitHit, claudeSucceeded } from './claude.ts';
@@ -13,9 +13,11 @@ import { duplicateNote, findTwin, isDuplicateNote, twinOutcome } from './dedup.t
 import { envInt, intSetting } from './env.ts';
 import { HttpError } from './http.ts';
 import { acquireLock } from './lock.ts';
-import { downloadPhotos, listPhotos, MAX_PHOTOS, photoDir } from './photos.ts';import { appendShortlist } from './shortlist.ts';
+import { downloadPhotos, listPhotos, MAX_PHOTOS, photoDir } from './photos.ts';
+import { readSettingsFile, resolveModels, settingsFile } from './settings.ts';
+import { appendShortlist } from './shortlist.ts';
 import { sources, sourcesFor } from './sources/index.ts';
-import { syncGone, syncLine, type SyncResult } from './sync.ts';
+import { syncDue, syncGone, syncLine, type SyncResult } from './sync.ts';
 import type { Listing, ListingSummary, SourceAdapter } from './sources/types.ts';
 import { buildCaption, ConsoleNotifier, escapeHtml, formatTop, pickPhotos, rankTop, TelegramNotifier, topKey, type Notifier } from './telegram.ts';
 
@@ -30,6 +32,7 @@ const { values: args } = parseArgs({
     'dry-run': { type: 'boolean', default: false },
     limit: { type: 'string' },
     model: { type: 'string' },
+    'text-model': { type: 'string' },
     city: { type: 'string' },
     digest: { type: 'boolean', default: false },
     recheck: { type: 'string' },
@@ -52,13 +55,21 @@ const RECHECK = new Set((args.recheck ?? '').split(',').map((s) => s.trim()).fil
  * перевіряється окремо (isAlive); ті, чия сторінка не відкривається, видаляються з БД разом із фото.
  */
 const SYNC = args.sync!;
+/**
+ * Хто запустив прогін — env RUN_TRIGGER від scripts/run.sh: `launchd` (за розкладом) або `manual` (плагін / schedule.sh
+ * run-now). Не задано — прогін з терміналу (npm run once тощо). Не CLI-аргумент: parseArgs строгий.
+ */
+const TRIGGER = process.env.RUN_TRIGGER ?? '';
+const SCHEDULED = TRIGGER === 'launchd';
 // Хибний --limit — зупинка, а не «без ліміту»: інакше одруківка запускає обробку всієї черги
 const LIMIT = args.limit === undefined ? Infinity : intSetting('--limit', args.limit, NaN, 0, Number.MAX_SAFE_INTEGER);
 if (Number.isNaN(LIMIT)) {
   console.error('--limit має бути цілим числом ≥ 0');
   process.exit(2);
 }
-const MODEL = args.model ?? process.env.CLAUDE_MODEL ?? 'haiku';
+/** Моделі тексту й фото: CLI > env > data/settings.env (плагін, schedule.sh model) > типові sonnet / haiku. */
+const MODELS = resolveModels({ cliText: args['text-model'], cliPhoto: args.model, file: readSettingsFile(settingsFile(DATA_DIR)) });
+const MODELS_LINE = `текст ${MODELS.text}, фото ${MODELS.photo}`;
 /** Місто пошуку: фільтр bazos, {{city}} у промптах, listings.city. Топ і досилання — лише в межах міста. */
 const CITY = getCity(args.city ?? process.env.CITY);
 const PHOTO_SCORE_MIN = envInt('PHOTO_SCORE_MIN', 5, 1, 10);
@@ -135,7 +146,9 @@ class Runner {
     const items = this.db.activeMatches(this.startedAt, CITY.name).flatMap((row) => {
       const text = TextResultSchema.safeParse(JSON.parse(row.text_result_json!));
       const photo = PhotoResultSchema.safeParse(JSON.parse(row.photo_result_json!));
-      return text.success && photo.success ? [{ row, text: text.data, photo: photo.data }] : [];
+      if (!text.success || !photo.success) return [];
+      // Надіслані раніше квартири без меблів (до появи цієї вимоги) у топ не беремо
+      return isUnfurnished(text.data, photo.data) ? [] : [{ row, text: text.data, photo: photo.data }];
     });
     // NEW — лише при першій появі в топі: top:seen — усі, хто вже був у надісланому топі
     // (top:last — старий формат, лише попередній топ; беремо як стартовий список). Зберігаємо після успішної відправки.
@@ -279,7 +292,7 @@ class Runner {
     // 1. Текст
     let text: TextResult;
     try {
-      text = await analyzeText(listing, priceChange, CITY.name, say);
+      text = await analyzeText(listing, priceChange, CITY.name, MODELS.text, say);
       this.db.saveTextResult(s.source, s.id, text);
     } catch (err) {
       return this.claudeFailed(s, 'текст', err, say);
@@ -305,7 +318,8 @@ class Runner {
     // Стара оцінка годиться, лише якщо на диску всі фото: раніше бралися тільки перші 6, така оцінка неповна
     const wanted = Math.min(listing.photoUrls.length, MAX_PHOTOS);
     const samePhotos = prev.photos_json === JSON.stringify(listing.photoUrls) && listPhotos(dir).length >= wanted;
-    if (prevPhoto?.success && samePhotos && !force) {
+    // Оцінка без поля furnished — стара: не знаємо, чи є меблі, тож оцінюємо фото заново
+    if (prevPhoto?.success && prevPhoto.data.furnished !== undefined && samePhotos && !force) {
       photo = prevPhoto.data;
       say(`фото без змін, використовую попередню оцінку ${photo.score}/10`);
     } else {
@@ -320,7 +334,7 @@ class Runner {
         return 'done';
       }
       try {
-        photo = await analyzePhotos(listing, text, dir, files, MODEL, CITY.name, say);
+        photo = await analyzePhotos(listing, text, dir, files, MODELS.photo, CITY.name, say);
         this.db.savePhotoResult(s.source, s.id, photo);
       } catch (err) {
         return this.claudeFailed(s, 'фото', err, say);
@@ -332,6 +346,11 @@ class Runner {
       this.db.setStatus(s.source, s.id, 'rejected', {
         reason: `фото ${photo.score}/10 < ${PHOTO_SCORE_MIN}: ${photo.summary_uk}`,
       });
+      return 'done';
+    }
+    if (isUnfurnished(text, photo)) {
+      say('→ відхилено за фото: без меблів');
+      this.db.setStatus(s.source, s.id, 'rejected', { reason: `фото ${photo.score}/10: без меблів — ${photo.furniture}` });
       return 'done';
     }
 
@@ -447,6 +466,7 @@ class Runner {
       `✅ підійшло: ${o.matched}`,
       `❌ не підійшло: ${o.rejected}`,
     ];
+    if (o.processed) lines.push(`🤖 моделі: ${MODELS_LINE}`);
     if (o.duplicates) lines.push(`♻️ дублікати з іншого сайту (не аналізую вдруге): ${o.duplicates}`);
     if (o.pending) lines.push(`⏳ відкладено через помилки: ${o.pending}`, ...problemLines(this.problems));
     if (o.gone) lines.push(`🗑 зникли: ${o.gone}`);
@@ -505,7 +525,12 @@ async function main() {
   const notifier: Notifier = !DRY_RUN && token && chatId ? new TelegramNotifier(token, chatId) : new ConsoleNotifier();
   const runner = new Runner(db, notifier);
   const runId = db.startRun(CITY.name);
-  log(`старт: ${CITY.name}, модель ${MODEL}${DRY_RUN ? ', dry-run' : ''}${DIGEST ? ', digest' : ''}${SYNC ? ', звірка' : ''}${Number.isFinite(LIMIT) ? `, ліміт ${LIMIT}` : ''}`);
+  // Автозвірка раз на добу — лише в планових (launchd) прогонах; ручна --sync працює як раніше
+  const autoSync = SCHEDULED && !SYNC && !DRY_RUN && syncDue(db.getMeta('sync:last'));
+  // Для плагіна: від цього моменту launchd рахує наступний плановий запуск (ручні прогони таймер не зсувають)
+  if (SCHEDULED && !DRY_RUN) db.setMeta('run:last_scheduled', runner.startedAt);
+  const how = TRIGGER === 'launchd' ? ', за розкладом' : TRIGGER === 'manual' ? ', вручну' : '';
+  log(`старт: ${CITY.name}${how}, моделі: ${MODELS_LINE}${DRY_RUN ? ', dry-run' : ''}${DIGEST ? ', digest' : ''}${SYNC ? ', звірка' : autoSync ? ', звірка (щодобова)' : ''}${Number.isFinite(LIMIT) ? `, ліміт ${LIMIT}` : ''}`);
 
   let fatal: Error | undefined;
   try {
@@ -523,7 +548,7 @@ async function main() {
       await Promise.all(take.map((item, i) => runner.processAndCount(item, `[${i + 1}/${take.length}]`)));
       left += queue.length - take.length;
     }
-    if (SYNC) await runner.sync();
+    if (SYNC || autoSync) await runner.sync();
     await runner.runSummary(left + runner.outcomes.skipped);
     if (runner.pageErrors >= 3) {
       await runner.alert('pages', `${runner.pageErrors} сторінок оголошень не вдалося відкрити/розпарсити — перевір лог`);
@@ -549,7 +574,7 @@ async function main() {
     db.close();
     release();
   }
-  log(`готово: у пошуку ${runner.stats.seen}, нових ${runner.stats.newCount}, підхожих ${runner.stats.matched}`);
+  log(`готово: у пошуку ${runner.stats.seen}, нових ${runner.stats.newCount}, підхожих ${runner.stats.matched} (моделі: ${MODELS_LINE})`);
   if (fatal) process.exitCode = 1;
 }
 

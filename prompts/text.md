@@ -53,6 +53,9 @@ Description:
   generic or electric heating (kúrenie, elektrické kúrenie, "vrátane kúrenia") — those are `null`.
   `washing_machine` (práčka), `balcony` (balkón, loggia, terasa) — the same rule: `true` / `false` / `null`.
   `parking` — short: e.g. "власне місце", "гараж", "на вулиці", "за доплату 50 €"; `null` if not mentioned.
+  `furnished`: "no" only if the text clearly says the apartment is unfurnished (nezariadený, bez nábytku) or that it has only
+  a kitchen unit / appliances / built-in wardrobes; "partly" — some furniture, or the landlord offers to furnish it;
+  `null` if not mentioned or unclear.
   `heating` — short, 2–5 words (e.g. "газовий котел", "центральне", "електричне, підлогове"); `null` if the type is not stated.
   `floor` — "3/8" (floor / total floors) or "3" if the total is unknown.
   `district_or_street` — keep the original Slovak spelling (e.g. "Starý Juh", "Levočská").

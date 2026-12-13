@@ -12,9 +12,13 @@
   it is a garsónka even when called 1-izbový. (In a 2-izbový a kitchen joined with the living room is fine.)
   If it's unclear whether the kitchen is separate — that's `maybe`, not `no`.
 - Rent up to €750 (with or without utilities — doesn't matter)
+- Not unfurnished. Unfurnished = the listing says so ("nezariadený", "bez nábytku", "bez zariadenia"), or offers only
+  a kitchen unit / appliances / built-in wardrobes. Partly furnished ("čiastočne zariadený") is fine,
+  unless the photos show that all the rooms (kitchen aside) are empty.
+  If furnishing isn't mentioned or is unclear — that's `maybe`, not `no`.
 
 ## Important (affects the score)
-- Furnished — very important!
+- Fully furnished is better than partly furnished — very important!
 - Heating type: doesn't matter, but mention it if described
 - Air conditioning: a plus
 - District/street: [TODO: preferred/avoided districts]

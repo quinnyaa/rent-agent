@@ -22,6 +22,13 @@ if (prompt.includes('LIMIT')) {
   say({ type: 'result', is_error: true, result: 'Claude AI usage limit reached' });
   process.exit(1);
 }
+// FAKE_CLAUDE_REPLY=text: валідна відповідь аналізу тексту (TextResult); аргументи виклику — у FAKE_CLAUDE_ARGS
+if (process.env.FAKE_CLAUDE_REPLY === 'text') {
+  if (process.env.FAKE_CLAUDE_ARGS) appendFileSync(process.env.FAKE_CLAUDE_ARGS, JSON.stringify(args) + '\n');
+  const text = { verdict: 'maybe', score: 6, reasons: ['ок'], red_flags: [], extracted: {}, summary_uk: 'тест' };
+  say({ type: 'result', is_error: false, num_turns: 1, result: JSON.stringify(text) });
+  process.exit(0);
+}
 const result = {
   args,
   hasKey: !!process.env.ANTHROPIC_API_KEY,

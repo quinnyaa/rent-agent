@@ -55,6 +55,8 @@ export const PhotoResultSchema = z.object({
   windows: z.string(),
   light: z.string(),
   furniture: z.string(),
+  // Чи є меблі на фото: 'no' — житлові кімнати показані й порожні → відхиляємо (isUnfurnished). У старих записах відсутнє
+  furnished: z.enum(['yes', 'partly', 'no']).nullable().optional(),
   red_flags: z.array(z.string()),
   photos_look_real: z.boolean(),
   summary_uk: z.string(),

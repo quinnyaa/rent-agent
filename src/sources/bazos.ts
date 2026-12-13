@@ -136,7 +136,8 @@ export const bazos: SourceAdapter = {
     try {
       const { status, location } = await headPage(url);
       if (status === 404 || status === 410) return false;
-      if (status >= 300 && status < 400) return !!location && isListingUrl(new URL(location, url).href);
+      // Редирект без адреси — незрозуміло, куди: не видаляємо (null), як і при інших сумнівах
+      if (status >= 300 && status < 400) return location ? isListingUrl(new URL(location, url).href) : null;
       return status >= 200 && status < 300 ? true : null;
     } catch {
       return null;

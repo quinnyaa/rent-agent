@@ -1,17 +1,22 @@
 #!/bin/bash
-# Автозапуск через launchd (macOS).
-#   scripts/schedule.sh install [хвилин]   — встановити/оновити і ввімкнути (за замовчуванням кожні 60 хв)
+# Автозапуск через launchd (macOS) і налаштування, які змінює плагін SwiftBar.
+#   scripts/schedule.sh interval 60|180|300|1440  — розклад: щогодини / 3 год / 5 год / раз на добу; вмикає, якщо вимкнено.
+#                                                   Прогону одразу НЕ робить (лише за розкладом і після входу в систему)
+#   scripts/schedule.sh install [хвилин]   — встановити/оновити і ввімкнути (за замовчуванням 60 хв) + прогін одразу
 #   scripts/schedule.sh uninstall          — видалити повністю (прибирає plist)
 #   scripts/schedule.sh disable            — вимкнути, plist лишається; стан переживає перезавантаження
-#   scripts/schedule.sh enable             — ввімкнути назад
-#   scripts/schedule.sh status             — стан: увімкнено / вимкнено / не встановлено
-#   scripts/schedule.sh run-now            — запустити зараз поза розкладом
+#   scripts/schedule.sh enable             — ввімкнути назад (без позачергового прогону)
+#   scripts/schedule.sh status             — стан: увімкнено / вимкнено / не встановлено, інтервал
+#   scripts/schedule.sh run-now            — прогін зараз у фоні; працює і з вимкненим автозапуском
 #   scripts/schedule.sh sync               — прогін зі звіркою: нові з пошуку + видалення зниклих із БД (у фоні)
+#   scripts/schedule.sh model [text|photo sonnet|opus|haiku] — модель для тексту/фото (data/settings.env); без аргументів — поточні
 set -eu
 LABEL="com.rentagent.poprad"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DOMAIN="gui/$(id -u)"
+SETTINGS="$DIR/data/settings.env"
+INTERVALS="60 180 300 1440"
 
 is_disabled() {
   launchctl print-disabled "$DOMAIN" 2>/dev/null | grep -Eq "\"$LABEL\"[[:space:]]*=>[[:space:]]*(disabled|true)"
@@ -21,12 +26,27 @@ is_loaded() {
   launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1
 }
 
-case "${1:-}" in
-  install)
-    MIN="${2:-60}"
-    mkdir -p "$DIR/data/logs" "$HOME/Library/LaunchAgents"
-    chmod +x "$DIR/scripts/run.sh"
-    cat > "$PLIST" <<PLIST
+# Плановий прогін іде саме зараз (процес належить launchd-агенту; bootout його вбив би)
+job_running() {
+  launchctl print "$DOMAIN/$LABEL" 2>/dev/null | grep -Eq '^[[:space:]]*state = running'
+}
+
+interval_name() {
+  case "$1" in
+    60) echo "щогодини" ;;
+    180) echo "кожні 3 год" ;;
+    300) echo "кожні 5 год" ;;
+    1440) echo "раз на добу" ;;
+    *) echo "кожні $1 хв" ;;
+  esac
+}
+
+# plist на диску — з RunAtLoad: після входу в систему прогін одразу, далі кожні $1 хв
+write_plist() {
+  local min="$1"
+  mkdir -p "$DIR/data/logs" "$HOME/Library/LaunchAgents"
+  chmod +x "$DIR/scripts/run.sh"
+  cat > "$PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -38,7 +58,7 @@ case "${1:-}" in
     <string>$DIR/scripts/run.sh</string>
   </array>
   <key>WorkingDirectory</key><string>$DIR</string>
-  <key>StartInterval</key><integer>$((MIN * 60))</integer>
+  <key>StartInterval</key><integer>$((min * 60))</integer>
   <key>RunAtLoad</key><true/>
   <key>ProcessType</key><string>Background</string>
   <key>StandardOutPath</key><string>$DIR/data/logs/launchd.out.log</string>
@@ -46,13 +66,74 @@ case "${1:-}" in
 </dict>
 </plist>
 PLIST
-    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+}
+
+unload() {
+  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  # bootout завершується не миттєво; bootstrap одразу після нього може впасти з «5: Input/output error»
+  for _ in 1 2 3 4 5 6 7 8 9 10; do is_loaded || return 0; sleep 0.5; done
+}
+
+# Завантажити агента БЕЗ прогону зараз. launchd запускає при bootstrap лише через RunAtLoad (StartInterval перший раз
+# спрацьовує через інтервал — перевірено 2026-12-07 на окремому тестовому агенті). Тому bootstrap іде з тимчасової
+# копії plist без RunAtLoad, а на диску лишається plist з RunAtLoad — його launchd бере при вході в систему.
+# Копія після bootstrap не потрібна: launchd читає plist лише під час завантаження.
+load_quiet() {
+  local tmpdir tmp
+  # launchctl bootstrap приймає лише файл з розширенням .plist — тому тимчасова папка, а в ній <label>.plist
+  tmpdir="$(mktemp -d "$DIR/data/.launchd.XXXXXX")"
+  tmp="$tmpdir/$LABEL.plist"
+  cp "$PLIST" "$tmp"
+  plutil -replace RunAtLoad -bool false "$tmp"
+  unload
+  local ok=1
+  for _ in 1 2 3; do
+    if launchctl bootstrap "$DOMAIN" "$tmp" 2>/dev/null; then ok=0; break; fi
+    sleep 1
+  done
+  rm -rf "$tmpdir"
+  if [ $ok -eq 0 ]; then
+    # Для плагіна: від цього моменту launchd відраховує інтервал до наступного запуску
+    date -u +%Y-%m-%dT%H:%M:%S.000Z > "$DIR/data/schedule.loaded"
+    return 0
+  fi
+  # Не лишати розклад вимкненим через збій: завантажуємо звичайний plist (з ним буде позачерговий прогін)
+  echo "Тихе завантаження не вдалося — завантажую звичайний plist (буде прогін зараз)" >&2
+  launchctl bootstrap "$DOMAIN" "$PLIST"
+}
+
+plist_interval_min() {
+  local sec
+  sec="$(plutil -extract StartInterval raw "$PLIST" 2>/dev/null || true)"
+  [ -n "$sec" ] && echo $((sec / 60))
+}
+
+case "${1:-}" in
+  interval)
+    MIN="${2:-}"
+    case " $INTERVALS " in
+      *" $MIN "*) ;;
+      *) echo "Інтервал має бути одним із: $INTERVALS (хвилин)" >&2; exit 2 ;;
+    esac
+    if job_running; then
+      echo "Зараз іде плановий прогін — змініть розклад після його завершення" >&2; exit 1
+    fi
+    mkdir -p "$DIR/data"
+    write_plist "$MIN"
+    launchctl enable "$DOMAIN/$LABEL"
+    load_quiet
+    echo "Розклад: $(interval_name "$MIN") (і після входу в систему). Прогону зараз не було — для нього: run-now"
+    ;;
+  install)
+    MIN="${2:-60}"
+    write_plist "$MIN"
+    unload
     launchctl enable "$DOMAIN/$LABEL"
     launchctl bootstrap "$DOMAIN" "$PLIST"
-    echo "Встановлено й увімкнено: кожні $MIN хв + одразу після входу в систему. Логи: $DIR/data/logs/"
+    echo "Встановлено й увімкнено: $(interval_name "$MIN") + одразу після входу в систему. Логи: $DIR/data/logs/"
     ;;
   uninstall)
-    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+    unload
     launchctl enable "$DOMAIN/$LABEL" 2>/dev/null || true
     rm -f "$PLIST"
     echo "Автозапуск видалено"
@@ -61,19 +142,18 @@ PLIST
     if [ ! -f "$PLIST" ]; then
       echo "Не встановлено: нічого вимикати"; exit 1
     fi
-    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+    unload
     launchctl disable "$DOMAIN/$LABEL"
-    echo "Автозапуск вимкнено (діє й після перезавантаження). Увімкнути: bash scripts/schedule.sh enable"
+    echo "Автозапуск вимкнено (діє й після перезавантаження). Ручний запуск і звірка працюють. Увімкнути: bash scripts/schedule.sh enable"
     ;;
   enable)
     if [ ! -f "$PLIST" ]; then
-      exec bash "$0" install
+      exec bash "$0" interval 60
     fi
+    mkdir -p "$DIR/data"
     launchctl enable "$DOMAIN/$LABEL"
-    if ! is_loaded; then
-      launchctl bootstrap "$DOMAIN" "$PLIST"
-    fi
-    echo "Автозапуск увімкнено"
+    is_loaded || load_quiet
+    echo "Автозапуск увімкнено: $(interval_name "$(plist_interval_min)")"
     ;;
   status)
     if [ ! -f "$PLIST" ] && ! is_loaded; then
@@ -84,27 +164,56 @@ PLIST
       echo "Стан: увімкнено"
       INFO="$(launchctl print "$DOMAIN/$LABEL" 2>/dev/null)"
       SEC="$(printf '%s\n' "$INFO" | sed -n 's/.*run interval = \([0-9]*\) seconds.*/\1/p' | head -1)"
-      [ -n "$SEC" ] && echo "Інтервал: $((SEC / 60)) хв"
+      [ -n "$SEC" ] && echo "Інтервал: $((SEC / 60)) хв ($(interval_name $((SEC / 60))))"
       printf '%s\n' "$INFO" | sed -n 's/^[[:space:]]*state = \(.*\)/Процес: \1/p' | head -1
       CODE="$(printf '%s\n' "$INFO" | sed -n 's/^[[:space:]]*last exit code = \(.*\)/\1/p' | head -1)"
       echo "Код виходу останнього запуску: ${CODE:-—}"
       RUNS="$(printf '%s\n' "$INFO" | sed -n 's/^[[:space:]]*runs = \([0-9]*\)/\1/p' | head -1)"
-      echo "Запусків: ${RUNS:-0}"
+      echo "Запусків (з моменту завантаження агента): ${RUNS:-0}"
     else
       echo "Стан: не завантажено (є plist, але не bootstrapped). Виконайте: bash scripts/schedule.sh enable"
     fi
     ;;
   run-now)
-    launchctl kickstart "$DOMAIN/$LABEL"
-    echo "Запущено. Лог: tail -f $DIR/data/logs/$(date +%Y-%m-%d).log"
+    # Не через launchd (kickstart працює лише з увімкненим агентом). Від одночасного прогону захищає data/run.lock.
+    mkdir -p "$DIR/data/logs"
+    chmod +x "$DIR/scripts/run.sh"
+    RUN_TRIGGER=manual nohup /bin/bash "$DIR/scripts/run.sh" >/dev/null 2>&1 &
+    disown 2>/dev/null || true
+    echo "Запущено у фоні. Лог: tail -f $DIR/data/logs/$(date +%Y-%m-%d).log"
     ;;
   sync)
     # Не через launchd: працює і при вимкненому автозапуску. Від одночасного прогону захищає data/run.lock.
+    mkdir -p "$DIR/data/logs"
     chmod +x "$DIR/scripts/run.sh"
-    nohup /bin/bash "$DIR/scripts/run.sh" --sync >/dev/null 2>&1 &
+    RUN_TRIGGER=manual nohup /bin/bash "$DIR/scripts/run.sh" --sync >/dev/null 2>&1 &
     disown 2>/dev/null || true
     echo "Звірку запущено у фоні. Лог: tail -f $DIR/data/logs/$(date +%Y-%m-%d).log"
     ;;
+  model)
+    if [ $# -eq 1 ]; then
+      TEXT="$(sed -n 's/^TEXT_MODEL=//p' "$SETTINGS" 2>/dev/null | tail -1)"
+      PHOTO="$(sed -n 's/^PHOTO_MODEL=//p' "$SETTINGS" 2>/dev/null | tail -1)"
+      echo "Модель тексту: ${TEXT:-sonnet}, модель фото: ${PHOTO:-haiku} ($SETTINGS)"
+      exit 0
+    fi
+    case "${2:-}" in
+      text) KEY="TEXT_MODEL" ;;
+      photo) KEY="PHOTO_MODEL" ;;
+      *) echo "Використання: schedule.sh model text|photo sonnet|opus|haiku" >&2; exit 2 ;;
+    esac
+    case "${3:-}" in
+      sonnet|opus|haiku) ;;
+      *) echo "Модель має бути: sonnet | opus | haiku" >&2; exit 2 ;;
+    esac
+    mkdir -p "$DIR/data"
+    # Атомарно: тимчасовий файл у тій самій папці + mv — прогін не прочитає напівзаписаний файл
+    TMP="$(mktemp "$DIR/data/.settings.XXXXXX")"
+    { grep -v "^$KEY=" "$SETTINGS" 2>/dev/null || true; echo "$KEY=$3"; } > "$TMP"
+    chmod 644 "$TMP"
+    mv "$TMP" "$SETTINGS"
+    echo "Модель $([ "$2" = text ] && echo тексту || echo фото): $3 — діє з наступного прогону"
+    ;;
   *)
-    sed -n '2,9p' "$0"; exit 1 ;;
+    sed -n '2,12p' "$0"; exit 1 ;;
 esac

@@ -48,6 +48,25 @@ export async function syncGone(rows: ListingRow[], { isAlive, remove, dryRun = f
   return result;
 }
 
+/** Як часто плановий (launchd) прогін сам робить звірку. */
+export const AUTO_SYNC_INTERVAL_MS = 24 * 3600_000;
+
+/**
+ * Чи пора плановому прогону робити звірку: `meta.sync:last` (JSON `{at, …}`) відсутній, зіпсований, без `at`
+ * або старший за `intervalMs`. Ручна звірка (`--sync`) теж оновлює `sync:last`, тож після неї автозвірка чекає добу.
+ */
+export function syncDue(lastRaw: string | undefined, now: Date = new Date(), intervalMs = AUTO_SYNC_INTERVAL_MS): boolean {
+  if (!lastRaw) return true;
+  let at: number;
+  try {
+    at = Date.parse((JSON.parse(lastRaw) as { at?: unknown }).at as string);
+  } catch {
+    return true;
+  }
+  if (Number.isNaN(at)) return true;
+  return now.getTime() - at >= intervalMs;
+}
+
 export function syncLine(r: SyncResult, dryRun = false): string {
   if (r.checked === 0) return '🧹 Звірка: усі оголошення з БД є в пошуку';
   return (

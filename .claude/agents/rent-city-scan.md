@@ -87,7 +87,7 @@ Through the same wrapper launchd uses (log goes to `data/logs/YYYY-MM-DD.log`). 
 FIRST_RUN_LIMIT=100000 bash scripts/run.sh --city <key> --digest
 ```
 
-- Model: default photo model (`haiku`) unless the user asked otherwise; the text stage is always sonnet (built in).
+- Model: default photo model (`haiku`) unless the user asked otherwise; models come from data/settings.env (menu bar; defaults: text sonnet, photos haiku); --model / --text-model override them for one run.
 - Never run without `--digest` for this task (that would send every match as a separate Telegram message).
 - No `--dry-run` here — the user wants results in the DB and the summary in Telegram.
 - At the end the runner sends one Telegram message: `у пошуку N, проаналізовано M, ✅ підійшло, ❌ не підійшло, …`

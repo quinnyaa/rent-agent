@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
-import { isListingUrl, parseDetailPage, parsePrice, parseSearchPage, searchPageUrl } from '../src/sources/bazos.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CITIES } from '../src/cities.ts';
+import { Db } from '../src/db.ts';
+import { bazos, isListingUrl, parseDetailPage, parsePrice, parseSearchPage, searchPageUrl } from '../src/sources/bazos.ts';
 
 const fixture = (name: string) => readFileSync(new URL(`../fixtures/${name}`, import.meta.url), 'utf-8');
 
@@ -103,4 +105,92 @@ describe('parsePrice', () => {
 describe('isListingUrl', () => {
   it('сторінка оголошення', () => expect(isListingUrl('https://reality.bazos.sk/inzerat/196186050/3-izbovy-byt.php')).toBe(true));
   it('редирект видаленого на пошук', () => expect(isListingUrl('https://reality.bazos.sk/inzeraty/delta-pekny/')).toBe(false));
+});
+
+/** Підміняє fetch: адреса → відповідь; таймери фейкові, щоб не чекати ввічливі паузи http.ts. */
+function mockFetch(routes: Record<string, () => Response>) {
+  vi.useFakeTimers();
+  const calls: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    calls.push(`${init?.method ?? 'GET'} ${url}`);
+    const route = routes[url];
+    if (!route) throw new Error(`неочікуваний запит: ${url}`);
+    return route();
+  });
+  return calls;
+}
+async function settle<T>(promise: Promise<T>): Promise<T> {
+  promise.catch(() => undefined);
+  await vi.runAllTimersAsync();
+  return promise;
+}
+
+describe('bazos: isAlive (звірка і топ)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+  const url = 'https://reality.bazos.sk/inzerat/196497972/2-izbovy-byt.php';
+  const status = (code: number, location?: string) => () =>
+    new Response(null, { status: code, headers: location ? { location } : {} });
+  const alive = async (route: () => Response) => {
+    vi.unstubAllGlobals();
+    const calls = mockFetch({ [url]: route });
+    const r = await settle(bazos.isAlive(url));
+    expect(calls).toEqual([`HEAD ${url}`]); // лише HEAD, без переходу за редиректом
+    return r;
+  };
+
+  it('200 → живе; 404/410 → видалене', async () => {
+    expect(await alive(status(200))).toBe(true);
+    expect(await alive(status(404))).toBe(false);
+    expect(await alive(status(410))).toBe(false);
+  });
+
+  it('301 на сторінку пошуку → видалене; 301 на інше оголошення-сторінку → живе; 301 без Location → невідомо', async () => {
+    expect(await alive(status(301, '/inzeraty/2-izbovy-byt/'))).toBe(false);
+    expect(await alive(status(301, 'https://reality.bazos.sk/prenajmu/byt/'))).toBe(false);
+    expect(await alive(status(301, '/inzerat/196497972/2-izbovy-byt-novy.php'))).toBe(true);
+    expect(await alive(status(301))).toBeNull();
+  });
+
+  it('5xx, 429 і мережева помилка → невідомо (null), запис лишається', async () => {
+    expect(await alive(status(503))).toBeNull();
+    expect(await alive(status(429))).toBeNull();
+    vi.unstubAllGlobals();
+    mockFetch({});
+    expect(await settle(bazos.isAlive(url))).toBeNull();
+  });
+});
+
+describe('bazos: обхід усіх сторінок пошуку і last_seen', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('проходить 8 сторінок (152 оголошення), і звірка не бачить «поза пошуком» жодного з них', async () => {
+    const p1 = fixture('bazos-search-p1.html');
+    const query = CITIES.poprad.bazosQuery;
+    // Сторінки 1–7: картки першої сторінки з унікальними ID (префікс — номер сторінки), сторінка 8 — справжня остання (12)
+    const page = (n: number) => () => new Response(p1.replace(/\/inzerat\/(\d+)\//g, (_m, id) => `/inzerat/${n}${id}/`));
+    const routes: Record<string, () => Response> = { [searchPageUrl(140, query)]: () => new Response(fixture('bazos-search-p8.html')) };
+    for (let n = 0; n < 7; n++) routes[searchPageUrl(n * 20, query)] = page(n + 1);
+    const calls = mockFetch(routes);
+    const items = await settle(bazos.fetchSearch(CITIES.poprad));
+    expect(calls).toHaveLength(8);
+    expect(items).toHaveLength(152);
+    expect(new Set(items.map((i) => i.id)).size).toBe(152);
+    vi.useRealTimers();
+
+    // Як Runner.collect: усі вже є в БД (+2 зниклі), прогін торкається кожної картки з пошуку
+    const db = new Db(':memory:');
+    for (const s of items) db.insertSummary(s, 'rejected');
+    for (const id of ['gone1', 'gone2']) db.insertSummary({ ...items[0], id }, 'notified');
+    await new Promise((r) => setTimeout(r, 5));
+    const startedAt = new Date().toISOString();
+    await new Promise((r) => setTimeout(r, 5));
+    for (const s of items) db.touch(s, db.get(s.source, s.id)!);
+    expect(db.notSeenSince(startedAt).map((r) => r.id).sort()).toEqual(['gone1', 'gone2']);
+  });
 });

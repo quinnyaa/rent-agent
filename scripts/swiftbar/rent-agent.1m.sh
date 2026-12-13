@@ -24,6 +24,8 @@ LOCK="$REPO/data/run.lock"
 SCHEDULE="$REPO/scripts/schedule.sh"
 TODAY_LOG="$REPO/data/logs/$(/bin/date +%Y-%m-%d).log"
 ERR_LOG="$REPO/data/logs/launchd.err.log"
+SETTINGS="$REPO/data/settings.env"
+LOADED_FILE="$REPO/data/schedule.loaded"
 
 # Пункти без дії SwiftBar малює сірими, як неактивні кнопки. Явний колір (світла,темна тема) це перекриває.
 TXT="color=#1D1D1F,#F5F5F7"
@@ -56,6 +58,29 @@ fi
 if [ -z "$INTERVAL_SEC" ] && [ -f "$PLIST" ]; then
   INTERVAL_SEC="$(/usr/bin/plutil -extract StartInterval raw "$PLIST" 2>/dev/null)"
 fi
+INTERVAL_MIN=""
+[ -n "$INTERVAL_SEC" ] && INTERVAL_MIN=$((INTERVAL_SEC / 60))
+interval_name() {
+  case "$1" in
+    60) echo "щогодини" ;;
+    180) echo "кожні 3 год" ;;
+    300) echo "кожні 5 год" ;;
+    1440) echo "раз на добу" ;;
+    *) echo "кожні $1 хв" ;;
+  esac
+}
+# Коли schedule.sh востаннє завантажив агента (зміна розкладу/увімкнення): від цього моменту launchd рахує інтервал
+LOADED_AT=""
+[ -f "$LOADED_FILE" ] && LOADED_AT="$(/usr/bin/tr -dc '0-9TZ:.-' < "$LOADED_FILE")"
+
+# --- Моделі (data/settings.env; той самий файл читає run.ts). Лише grep/sed — файл не виконується ---
+setting() {
+  local v=""
+  [ -f "$SETTINGS" ] && v="$(/usr/bin/sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$SETTINGS" | /usr/bin/tail -1 | /usr/bin/tr -dc 'a-z')"
+  case "$v" in sonnet|opus|haiku) echo "$v" ;; *) echo "$2" ;; esac
+}
+TEXT_MODEL="$(setting TEXT_MODEL sonnet)"
+PHOTO_MODEL="$(setting PHOTO_MODEL haiku)"
 
 # --- Дані з БД (одним запитом) ---
 # Лише запуски/оголошення Попраду (основний автозапуск); разові прогони інших міст (--city) не враховуються.
@@ -68,6 +93,9 @@ if [ -s "$DB" ]; then
   # Без -readonly: після закриття БД агентом файлів -wal/-shm немає, а readonly-з'єднання не може їх створити
   ROW="$(/usr/bin/sqlite3 -cmd '.timeout 300' -separator $'\x1f' "$DB" "
     WITH last AS (SELECT * FROM runs WHERE city = 'Poprad' ORDER BY id DESC LIMIT 1),
+         -- Відлік наступного планового: останній прогін launchd (ручні таймер не зсувають) або завантаження агента
+         n AS (SELECT max(coalesce((SELECT value FROM meta WHERE key = 'run:last_scheduled'), (SELECT started_at FROM last)),
+                          '${LOADED_AT}') AS t),
          today AS (SELECT * FROM runs
                    WHERE city = 'Poprad' AND started_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', 'localtime', 'start of day', 'utc'))
     SELECT l.id,
@@ -77,8 +105,10 @@ if [ -s "$DB" ]; then
            CAST((julianday('now') - julianday(l.started_at)) * 1440 AS INTEGER),
            CAST(round((julianday(l.finished_at) - julianday(l.started_at)) * 86400) AS INTEGER),
            l.finished_at IS NOT NULL,
-           strftime('%H:%M', l.started_at, '+${INTERVAL_SEC:-0} seconds', 'localtime'),
-           datetime(l.started_at, '+${INTERVAL_SEC:-0} seconds') < datetime('now'),
+           CASE WHEN date(n.t, '+${INTERVAL_SEC:-0} seconds', 'localtime') = date('now', 'localtime')
+                THEN strftime('%H:%M', n.t, '+${INTERVAL_SEC:-0} seconds', 'localtime')
+                ELSE strftime('%d.%m %H:%M', n.t, '+${INTERVAL_SEC:-0} seconds', 'localtime') END,
+           datetime(n.t, '+${INTERVAL_SEC:-0} seconds') < datetime('now'),
            (SELECT count(*) FROM today),
            (SELECT coalesce(sum(new_count), 0) FROM today),
            (SELECT coalesce(sum(matched), 0) FROM today),
@@ -89,7 +119,7 @@ if [ -s "$DB" ]; then
            coalesce((SELECT json_extract(value, '$.removed') FROM meta WHERE key = 'sync:last'), ''),
            CASE WHEN length(l.error) > 80 THEN substr(replace(replace(l.error, char(10), ' '), '|', '¦'), 1, 79) || '…'
                 ELSE replace(replace(l.error, char(10), ' '), '|', '¦') END
-    FROM last l;" 2>/dev/null)"
+    FROM last l, n;" 2>/dev/null)"
 fi
 IFS=$'\x1f' read -r R_ID R_START R_IS_TODAY R_DATE R_AGO R_DUR R_DONE R_NEXT R_NEXT_PAST \
   T_RUNS T_NEW T_MATCHED TOTAL_MATCHED AUTH_SINCE SYNC_AT SYNC_REMOVED R_ERR <<< "$ROW"
@@ -131,7 +161,7 @@ echo "---"
 case "$STATE" in
   увімкнено)
     TITLE="Автозапуск увімкнено"
-    [ -n "$INTERVAL_SEC" ] && TITLE="$TITLE · кожні $((INTERVAL_SEC / 60)) хв"
+    [ -n "$INTERVAL_MIN" ] && TITLE="$TITLE · $(interval_name "$INTERVAL_MIN")"
     echo "$TITLE | sfimage=checkmark.circle.fill sfcolor=#34C759 $TXT refresh=true" ;;
   вимкнено)
     echo "Автозапуск вимкнено | sfimage=pause.circle.fill sfcolor=#FF9F0A $TXT refresh=true" ;;
@@ -182,12 +212,11 @@ if [ -n "$EXIT_CODE" ] && [ "$EXIT_CODE" != "0" ]; then
 fi
 
 echo "---"
+# Ручний запуск — завжди (і з вимкненим автозапуском): schedule.sh run-now запускає run.sh у фоні, повз launchd
 if [ "$RUNNING" = "1" ]; then
   echo "Запустити зараз (уже йде) | sfimage=play.fill"
-elif [ "$STATE" = "увімкнено" ]; then
-  echo "Запустити зараз | sfimage=play.fill bash=/bin/bash param1=\"$SCHEDULE\" param2=run-now terminal=false refresh=true"
 else
-  echo "Запустити зараз (спершу увімкніть автозапуск) | sfimage=play.fill"
+  echo "Запустити зараз | sfimage=play.fill bash=/bin/bash param1=\"$SCHEDULE\" param2=run-now terminal=false refresh=true"
 fi
 # Звірка: звичайний прогін + видалення з БД оголошень, яких уже немає на сайті. Працює і без автозапуску.
 if [ "$RUNNING" = "1" ]; then
@@ -195,11 +224,43 @@ if [ "$RUNNING" = "1" ]; then
 else
   echo "Звірити з сайтом | sfimage=arrow.triangle.2.circlepath bash=/bin/bash param1=\"$SCHEDULE\" param2=sync terminal=false refresh=true"
 fi
-if [ "$STATE" = "увімкнено" ]; then
-  echo "Вимкнути автозапуск | sfimage=pause.fill bash=/bin/bash param1=\"$SCHEDULE\" param2=disable terminal=false refresh=true"
-else
-  echo "Увімкнути автозапуск | sfimage=power bash=/bin/bash param1=\"$SCHEDULE\" param2=enable terminal=false refresh=true"
-fi
+
+# --- Розклад: ✓ на поточному; зміна не запускає прогін. Під час прогону неактивне (перезавантаження агента вбило б його) ---
+if [ "$STATE" = "увімкнено" ] && [ -n "$INTERVAL_MIN" ]; then CUR="$INTERVAL_MIN"; else CUR="off"; fi
+if [ "$CUR" = "off" ]; then SCHED_NAME="вимкнено"; else SCHED_NAME="$(interval_name "$CUR")"; fi
+echo "Розклад: $SCHED_NAME | sfimage=clock $TXT"
+for M in 60 180 300 1440 off; do
+  ARG="param2=interval param3=$M"
+  case "$M" in
+    60) NAME="Щогодини" ;;
+    180) NAME="Кожні 3 год" ;;
+    300) NAME="Кожні 5 год" ;;
+    1440) NAME="Раз на добу" ;;
+    off) NAME="Вимкнено"; ARG="param2=disable" ;;
+  esac
+  CHECK=""
+  [ "$M" = "$CUR" ] && CHECK="checked=true"
+  if [ "$RUNNING" = "1" ] || [ "$M" = "$CUR" ] || { [ "$M" = "off" ] && [ "$STATE" = "не встановлено" ]; }; then
+    echo "--$NAME | $CHECK $TXT"
+  else
+    echo "--$NAME | $CHECK bash=/bin/bash param1=\"$SCHEDULE\" $ARG terminal=false refresh=true"
+  fi
+done
+[ "$RUNNING" = "1" ] && echo "--(іде прогін — змініть після завершення) | $DIM"
+
+# --- Моделі: окремо для тексту й фото, ✓ на поточній; діють з наступного прогону ---
+model_menu() { # $1 — заголовок, $2 — text|photo, $3 — поточна
+  echo "$1: $3 | sfimage=cpu $TXT"
+  for M in sonnet opus haiku; do
+    if [ "$M" = "$3" ]; then echo "--$M | checked=true $TXT"
+    else echo "--$M | bash=/bin/bash param1=\"$SCHEDULE\" param2=model param3=$2 param4=$M terminal=false refresh=true"
+    fi
+  done
+  echo "-----"
+  echo "--opus витрачає ліміт підписки найшвидше, haiku — найповільніше | $DIM size=11"
+}
+model_menu "Модель тексту" text "$TEXT_MODEL"
+model_menu "Модель фото" photo "$PHOTO_MODEL"
 
 echo "---"
 if [ -f "$TODAY_LOG" ]; then

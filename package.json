@@ -20,7 +20,9 @@
     "schedule:disable": "bash scripts/schedule.sh disable",
     "schedule:status": "bash scripts/schedule.sh status",
     "schedule:run-now": "bash scripts/schedule.sh run-now",
-    "schedule:sync": "bash scripts/schedule.sh sync"
+    "schedule:sync": "bash scripts/schedule.sh sync",
+    "schedule:interval": "bash scripts/schedule.sh interval",
+    "schedule:model": "bash scripts/schedule.sh model"
   },
   "dependencies": {
     "cheerio": "^1.2.0",

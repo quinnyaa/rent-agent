@@ -32,7 +32,7 @@ against your own requirements, and sends the ones that fit to Telegram.
 - [Configuration (`.env`)](#configuration-env)
 - [Make it yours](#make-it-yours)
 - [Running](#running)
-- [Run it every hour (launchd)](#run-it-every-hour-launchd)
+- [Run it on a schedule (launchd)](#run-it-on-a-schedule-launchd)
 - [Menu-bar icon (SwiftBar)](#menu-bar-icon-swiftbar)
 - [How it works](#how-it-works)
 - [What you get in Telegram](#what-you-get-in-telegram)
@@ -42,7 +42,7 @@ against your own requirements, and sends the ones that fit to Telegram.
 
 ## Requirements
 
-- **macOS** for the hourly schedule and the menu-bar icon. The agent itself (`npm run once`) runs anywhere Node and
+- **macOS** for the schedule and the menu-bar icon. The agent itself (`npm run once`) runs anywhere Node and
   `claude` do.
 - **Node.js ≥ 22.13** (uses the built-in `node:sqlite`; no build step, TypeScript runs through `tsx`).
 - **[Claude Code CLI](https://claude.com/claude-code)** logged in to a Claude subscription: `claude auth login`.
@@ -85,13 +85,35 @@ From then on only new listings and listings whose price changed are analyzed. Th
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | — | Bot token from @BotFather |
 | `TELEGRAM_CHAT_ID` | — | Chat to send to (see above) |
-| `CLAUDE_MODEL` | `haiku` | Model for **photo** analysis: `haiku`, `sonnet` (more attentive, costs more of your limit) or `opus`. Text analysis always uses `sonnet` |
+| `CLAUDE_MODEL` | — | Pins the **photo** model and overrides the menu-bar choice — leave it unset unless you want that (see [Models](#models)) |
+| `CLAUDE_TEXT_MODEL` | — | Same for the **text** model |
 | `PHOTO_SCORE_MIN` | `5` | Minimum photo score (1–10) for a listing to be sent |
 | `FIRST_RUN_LIMIT` | `40` | How many listings to analyze on the very first run |
 | `HEARTBEAT_HOUR` | `20` | After this hour (0–23) a daily "still alive" report is sent |
 | `CLAUDE_PARALLEL` | `4` | Concurrent `claude` calls. Site requests are still strictly sequential |
 | `CITY` | `poprad` | Which city from `src/cities.ts` to search (same as `--city`) |
-| `DATA_DIR` | `data` | Alternative folder for the database and photos (handy for experiments) |
+| `DATA_DIR` | `data` | Alternative folder for the database, photos and `settings.env` (handy for experiments) |
+
+### Models
+
+Text and photos are analyzed by separate `claude` calls, and each can use `sonnet`, `opus` or `haiku`. Defaults: text
+`sonnet`, photos `haiku`. `opus` uses up the subscription limit fastest, `haiku` slowest.
+
+Pick them in the menu-bar icon (**Text model** / **Photo model**) or from the terminal:
+
+```bash
+npm run schedule:model -- text opus     # or: bash scripts/schedule.sh model text opus
+npm run schedule:model -- photo sonnet
+npm run schedule:model                  # show the current choice
+```
+
+The choice is stored in `data/settings.env` (gitignored, plain `TEXT_MODEL=…` / `PHOTO_MODEL=…` lines) and read on
+every run. Precedence, highest first: command-line flag (`--text-model`, `--model` for photos) → environment
+(`CLAUDE_TEXT_MODEL`, `CLAUDE_MODEL`, including `.env`) → `data/settings.env` → default. An unknown value is ignored
+with a warning in the log. The `старт:` line of each run's log shows which models were used.
+
+Changing the photo model does not re-score listings that were already analyzed (their photo score is cached). To
+re-evaluate them, use `--recheck <ids>` or reset their status (see [Troubleshooting](#troubleshooting)).
 
 ## Make it yours
 
@@ -102,8 +124,9 @@ The repository ships with the author's setup (Poprad, up to €750). These are t
 | Apartment requirements | `criteria.md` | Your personal file (gitignored). Plain text, re-read on every run. Replace the price cap, the wishes and the `[TODO: …]` lines. If the file is missing, `criteria.example.md` is used |
 | City, radius, price range | `src/cities.ts` | See below |
 | Default city | `DEFAULT_CITY` in `src/cities.ts`, or `--city <key>` / `CITY` in `.env` | |
-| Bot token, thresholds, model | `.env` | Gitignored |
-| Schedule interval | `bash scripts/schedule.sh install <minutes>` | 60 by default |
+| Bot token, thresholds | `.env` | Gitignored |
+| Models for text and photos | menu-bar icon or `bash scripts/schedule.sh model text\|photo <model>` | See [Models](#models) |
+| Schedule interval | menu-bar icon or `bash scripts/schedule.sh interval 60\|180\|300\|1440` | 60 by default |
 | launchd job name | `LABEL` in `scripts/schedule.sh` **and** `scripts/swiftbar/rent-agent.1m.sh` | `com.rentagent.poprad`. No need to change it; if you do, run `npm run schedule:uninstall` first |
 | Message language | `prompts/*.md` and the strings in `src/telegram.ts`, `src/run.ts` | The prompts ask the model to answer in Ukrainian — change that instruction for another language |
 | Another listings site | `src/sources/` | See [Development](#development) |
@@ -147,7 +170,8 @@ logs), `.claude/settings.local.json`.
 npm run once                              # one run
 npm run once -- --dry-run                 # no Telegram: messages are printed to the console
 npm run once -- --limit 5                 # process at most 5 listings
-npm run once -- --model sonnet            # another model for photos
+npm run once -- --model sonnet            # another model for photos, this run only
+npm run once -- --text-model opus         # another model for text, this run only
 npm run once -- --city kosice             # another city (poprad | kosice | mikulas | bratislava)
 npm run once -- --city kosice --digest    # no per-listing messages: only a summary with the top 10
 npm run once -- --recheck 195366854,196650963   # re-analyze these listings from the database
@@ -165,35 +189,43 @@ DATA_DIR=/tmp/rent-test npm run once -- --dry-run --limit 3
 If you use Claude Code, the repository also includes a subagent (`.claude/agents/rent-city-scan.md`) for a one-off scan
 of a city: ask Claude Code something like "analyze all apartments in Liptovský Mikuláš and send only the top 10".
 
-## Run it every hour (launchd)
+## Run it on a schedule (launchd)
 
 ```bash
-npm run schedule:install          # install and enable (every 60 min, and right after login)
-bash scripts/schedule.sh install 30   # a different interval, in minutes
+npm run schedule:install          # install and enable (every 60 min, and right after login); runs once right away
+npm run schedule:interval -- 180  # change the schedule: 60 | 180 | 300 | 1440 minutes (enables it if disabled)
 npm run schedule:status           # enabled / disabled / not installed, interval, last exit code
-npm run schedule:run-now          # run now, outside the schedule
-npm run schedule:disable          # pause; survives reboots
+npm run schedule:run-now          # run now, in the background — works even when the schedule is disabled
+npm run schedule:disable          # pause; survives reboots (manual runs and sync still work)
 npm run schedule:enable           # resume
 npm run schedule:sync             # a run with site sync, in the background
 npm run schedule:uninstall        # remove completely
 ```
+
+- Changing the interval (or `enable`) does **not** trigger a run: the job is reloaded from a copy of the plist without
+  `RunAtLoad`, so the first run comes one interval later. The plist on disk keeps `RunAtLoad`, so there is still a run
+  right after login. Changing the interval is refused while a scheduled run is in progress (reloading would kill it).
 
 - No API key is involved: `claude` takes the subscription login from the macOS Keychain, which the launchd job can read
   because it runs in your user session.
 - If the Mac was asleep, missed runs do not pile up — there is one run after wake-up.
 - Logs are written per day to `data/logs/YYYY-MM-DD.log` and kept for 30 days. launchd's own errors go to
   `data/logs/launchd.err.log`.
-- A lock file prevents overlapping runs.
+- A lock file prevents overlapping runs, including a manual run started while a scheduled one is going.
+- After wake-up the network may not be ready yet: `run.sh` waits up to 60 s for a default route before starting.
 - If you move the project folder, run `npm run schedule:install` again — the path is stored in
   `~/Library/LaunchAgents/com.rentagent.poprad.plist`.
 
 ### Site sync (`--sync`)
 
-The hourly run only sees what is in the search results, so listings that vanished from the site would stay in the
-database. A sync run (`npm run sync`, `npm run schedule:sync`, or the menu-bar button) does a normal run and then checks
-every stored listing that was not in the search with a HEAD request. Gone → removed from the database together with its
-photos. Still reachable, or could not be checked → kept. It is manual on purpose and is skipped if the search itself
-failed.
+A normal run only sees what is in the search results, so listings that vanished from the site would stay in the
+database. A sync run does a normal run and then checks every stored listing that was not in the search (bazos: a HEAD
+request, nehnutelnosti: the page). Gone → removed from the database together with its photos. Still reachable, or could
+not be checked → kept. Sync is skipped if the search itself failed.
+
+- **Automatically once a day:** a scheduled (launchd) run also syncs when the last sync was 24 hours ago or more (or
+  never happened).
+- **Manually any time:** `npm run sync`, `npm run schedule:sync`, or the menu-bar button.
 
 ## Menu-bar icon (SwiftBar)
 
@@ -210,8 +242,15 @@ open -a SwiftBar
 - To keep the icon after a reboot, enable SwiftBar → Preferences → General → "Launch at login".
 - Icons: ⏳ a run is in progress · ⏸ schedule disabled or not installed · 🔑 Claude is not logged in (the menu offers a
   login button that opens `claude auth login` in a terminal) · ⚠️ the last run had errors · 🏠 all good, waiting.
-- The menu shows the schedule state, the last run, today's totals, and buttons to run now, sync with the site, and
-  enable/disable the schedule, plus links to the log, the shortlist and the project folder. Menu labels are in Ukrainian.
+- The menu shows the schedule state, the last run, the next scheduled run, today's totals, and links to the log, the
+  shortlist and the project folder. Menu labels are in Ukrainian.
+- Controls:
+  - **Run now** — always available unless a run is already in progress, even with the schedule disabled.
+  - **Sync with the site** — a run plus removal of listings that are gone (see above).
+  - **Schedule** submenu — every hour / 3 h / 5 h / once a day / off; the current one is ticked. Switching does not
+    start a run.
+  - **Text model** and **Photo model** submenus — `sonnet` / `opus` / `haiku`, chosen separately (see
+    [Models](#models)).
 
 ## How it works
 
@@ -222,7 +261,10 @@ open -a SwiftBar
    When in doubt it must answer `maybe`, not `no` — missing a good apartment is worse than looking at an extra one.
 3. **Photos.** For `yes` / `maybe`, downloads all photos (up to 20) to `data/photos/` and sends **all** of them to the
    model in a single message (`prompts/photos.md`). Listings without photos are rejected.
-4. **Deliver.** If the photo score is ≥ `PHOTO_SCORE_MIN`, the listing is sent to Telegram (the 5 best photos plus a
+   **Unfurnished apartments are never sent**: they are rejected if the model finds this in the text or sees empty rooms
+   in the photos. Partly furnished ones still pass, unless all the rooms in the photos are empty. (To change this, edit `criteria.md` and `isUnfurnished` in
+   `src/analyze/index.ts`.)
+4. **Deliver.** If the photo score is ≥ `PHOTO_SCORE_MIN` and the apartment is not unfurnished, the listing is sent to Telegram (the 5 best photos plus a
    caption) and appended to `shortlist.md`.
 
 Listings are processed concurrently, but all site requests share one sequential queue (pages 2–5 s apart, photos

@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Персональний агент пошуку оренди квартири в Попраді (Словаччина). Раз на годину (launchd) обходить пошук на
+Персональний агент пошуку оренди квартири в Попраді (Словаччина). За розкладом (launchd: щогодини / 3 год / 5 год / раз на добу — обирається в плагіні) обходить пошук на
 reality.bazos.sk і nehnutelnosti.sk, кожне нове оголошення аналізує через `claude -p` (спершу текст, потім фото), підхожі шле в Telegram
 і дописує в `shortlist.md`. Працює локально на macOS користувача, оплата лише через підписку Claude (не API).
 
@@ -19,6 +19,7 @@ npm test                                  # vitest: парсер на fixtures, 
 npm run typecheck                         # tsc --noEmit
 npm run once -- --dry-run --limit 3       # прогін без Telegram (вивід у консоль)
 DATA_DIR=/tmp/rent-test npm run once -- --dry-run --limit 3 --model haiku   # окрема БД, не чіпає основну
+DATA_DIR=/tmp/rent-test npm run once -- --dry-run --limit 0                 # без викликів Claude: рядок «старт:» з моделями
 ```
 
 Реальний прогін (`npm run once` без `--dry-run`) шле повідомлення в Telegram і витрачає ліміт підписки —
@@ -36,12 +37,13 @@ src/analyze/index.ts    analyzeText / analyzePhotos: підставляє criter
 src/analyze/schemas.ts  zod-схеми TextResult / PhotoResult (те, що повертає модель і зберігається в БД як JSON)
 src/claude.ts           spawn `claude -p`: семафор CLAUDE_PARALLEL, детект ліміту, extractJson, askJson (1 повтор при невалідному JSON)
 src/http.ts             ВСІ запити до сайтів через одну послідовну чергу з паузами (сторінки 2–5 с, фото 0.5–1 с), 1 повтор; лише https і домени з ALLOWED_DOMAINS, стеля розміру відповіді
+src/settings.ts         моделі тексту/фото: data/settings.env (KEY=value), білий список sonnet|opus|haiku, пріоритет CLI > env > файл > типове
 src/env.ts              intSetting / envInt: цілі числа з env і аргументів у межах, сміття → типове значення з попередженням
 src/db.ts               SQLite: таблиці listings, runs, meta; статуси й переходи
 src/photos.ts           усі фото (до 20) → data/photos/<source>-<id>/01.jpg… (1024 px, для Telegram); encodeForModel → 768 px base64
 src/telegram.ts         TelegramNotifier / ConsoleNotifier, buildCaption (≤1024 симв.: блок фактів factLines + плюси/мінуси), pickPhotos, rankTop, formatTop
 src/shortlist.ts        дописує підхожі в shortlist.md
-src/sync.ts             syncGone / syncLine: звірка --sync (перевірка сторінок оголошень, яких немає в пошуку)
+src/sync.ts             syncGone / syncLine: звірка (перевірка сторінок оголошень, яких немає в пошуку); syncDue — чи пора щодобовій автозвірці
 src/dedup.ts            дублікати між сайтами: textFingerprint / findTwin / twinOutcome (та сама ціна + той самий текст)
 src/problems.ts         describeProblem: коротка причина помилки для підсумку Telegram; AUTH_HINT
 src/lock.ts             data/run.lock з PID; застарілий lock знімається автоматично
@@ -52,10 +54,14 @@ prompts/photos.md       шаблон аналізу фото (фото пере�
 prompts/extras.md       шаблон для backfill-extras
 criteria.md             вимоги користувача до квартири — читається на кожному запуску; особистий, у .gitignore
 criteria.example.md     приклад у репозиторії; береться, якщо criteria.md немає (`criteriaFile` в analyze/index.ts)
-scripts/run.sh          обгортка для launchd: PATH, лог у data/logs/YYYY-MM-DD.log, ротація 30 днів
-scripts/schedule.sh     керування launchd-агентом com.rentagent.poprad (install/enable/disable/status/run-now); `sync` — run.sh --sync у фоні, повз launchd
+scripts/run.sh          обгортка прогону: PATH, RUN_TRIGGER (без аргументів і без змінної → launchd), очікування мережі до 60 с,
+                        лог у data/logs/YYYY-MM-DD.log, ротація 30 днів
+scripts/schedule.sh     керування launchd-агентом com.rentagent.poprad: interval 60|180|300|1440 (без позачергового прогону),
+                        enable/disable/status/install/uninstall; run-now і sync — run.sh у фоні повз launchd (RUN_TRIGGER=manual);
+                        model text|photo sonnet|opus|haiku — пише data/settings.env атомарно
 scripts/claude-login.sh `claude auth login` для кнопки «Увійти в Claude…» у плагіні
-scripts/swiftbar/       плагін рядка меню; читає data/rent.db, data/run.lock і логи
+scripts/swiftbar/       плагін рядка меню; читає data/rent.db, data/run.lock, data/settings.env, data/schedule.loaded і логи;
+                        підменю «Розклад», «Модель тексту», «Модель фото»
 .github/                CI (typecheck, тести, npm audit на push/PR) і Dependabot
 docs/source-bazos.md    опис розмітки bazos (селектори, URL, пагінація) — звіряти при поломці парсера
 docs/source-nehnutelnosti.md  опис nehnutelnosti.sk: robots.txt, формат вбудованих даних, categories, пагінація, фото, видалені
@@ -63,7 +69,7 @@ docs/prompts/           ТЗ-промпти, якими будувалися ч�
 fixtures/               збережений HTML для тестів парсерів (імена продавців/телефони замінено заглушками — так само робити з новими);
                         nehnutelnosti-* обрізані до вбудованих даних (сторінка важить 0.4–0.8 МБ)
 tests/bin/fake-claude.mjs  фейковий `claude` для тестів (підставляється через CLAUDE_BIN)
-data/                   (gitignored) rent.db, photos/, logs/, run.lock
+data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings.env (моделі), schedule.loaded (коли агента завантажено)
 ```
 
 ## Конвеєр обробки одного оголошення (`Runner.process`)
@@ -74,11 +80,11 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock
 2. `fetchListing` → 404/410 або редирект на пошук (bazos.ts кидає `HttpError(410)`, якщо кінцева URL не `/inzerat/<id>/`)
    = оголошення **видаляється з БД** разом із фото (`removeListing`); інша помилка = `pending_analysis`.
    Далі — перевірка на дублікат з іншого сайту (`Runner.duplicate`, див. інваріанти): дублікат далі не йде.
-3. Текст: модель **завжди `sonnet`, без роздумів, `effort max`** (константи в `analyze/index.ts`). `verdict=no` → `rejected`.
+3. Текст: модель з налаштувань (типово `sonnet`), **без роздумів, `effort max`** (`analyze/index.ts`). `verdict=no` → `rejected`.
 4. Без фото → `rejected` («немає фото»).
 5. Фото: моделі йдуть **усі** фото оголошення (`MAX_PHOTOS = 20` — лише запобіжник), не перші кілька — інакше висновки
-   на кшталт «ванна не показана» хибні (вимога користувача). Якщо список URL не змінився і на диску є всі фото —
-   береться попередня оцінка без виклику Claude. Модель для фото — `--model` / `CLAUDE_MODEL` (default `haiku`). `score < PHOTO_SCORE_MIN` → `rejected`.
+   на кшталт «ванна не показана» хибні (вимога користувача). Якщо список URL не змінився, на диску є всі фото й оцінка має поле `furnished` —
+   береться попередня оцінка без виклику Claude. Модель для фото — з налаштувань (типово `haiku`). `score < PHOTO_SCORE_MIN` → `rejected`; без меблів (`isUnfurnished`) → `rejected` (`фото N/10: без меблів — …`).
 6. `matched` → `deliver` (Telegram + shortlist) → `notified`. Збій Telegram лишає `matched`, наступний запуск дошле.
 
 Усі оголошення обробляються через `Promise.all` одночасно; темп задають черга в `http.ts` і семафор у `claude.ts`.
@@ -92,6 +98,19 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock
 
 ## Важливі інваріанти — не ламати
 
+- **Моделі** (`src/settings.ts`): текст `--text-model` > `CLAUDE_TEXT_MODEL` > `TEXT_MODEL` у `<DATA_DIR>/settings.env` > `sonnet`;
+  фото `--model` (стара назва) > `CLAUDE_MODEL` > `PHOTO_MODEL` у файлі > `haiku`. Лише `sonnet|opus|haiku`; сміття —
+  попередження і наступне джерело. Файл читається на кожному прогоні, пише його плагін / `schedule.sh model` (тимчасовий
+  файл + `mv`). Env перекриває вибір у плагіні — тому `CLAUDE_MODEL` у `.env` закоментований; при розбіжності в лозі
+  попередження. `--effort max` приймають усі три моделі (перевірено на haiku). Зміна моделі фото **не** переоцінює старі
+  (кеш фото) — для цього `--recheck` або `UPDATE … SET status='new'`. Рядки `старт:` / `готово:` і підсумок Telegram показують обидві моделі.
+- **Хто запустив** — env `RUN_TRIGGER` (не CLI-аргумент: `parseArgs` строгий): `launchd` (run.sh без аргументів),
+  `manual` (плагін: run-now / sync), порожньо — термінал. Від нього залежать автозвірка і `meta.run:last_scheduled`
+  (від нього плагін рахує «Наступний»; ручні прогони таймер launchd не зсувають).
+- **launchd без позачергових прогонів:** plist на диску має `RunAtLoad=true` (прогін після входу в систему), але
+  `interval`/`enable` завантажують тимчасову копію без `RunAtLoad` (`load_quiet` у schedule.sh; файл мусить мати
+  розширення `.plist`, інакше bootstrap падає). StartInterval при bootstrap не спрацьовує — перший запуск через інтервал.
+  `interval` відмовляє, поки йде плановий прогін (bootout вбив би його). `install` — як раніше, з прогоном одразу.
 - **Тільки підписка.** `childEnv()` у `claude.ts` видаляє `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDECODE`. Є тест.
 - **Ліміт підписки:** перший `ClaudeLimitError` ставить глобальний прапорець, далі нові виклики не запускаються;
   оголошення йде в `pending_analysis` **без** збільшення `attempts` (`countAttempt: false`).
@@ -130,6 +149,12 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock
   заповнює `must_have` перед вердиктом; `enforceMustHave` ставить `no`, якщо там є `met: false`.
 - `--setting-sources ''` обов'язковий: без нього дочірній `claude` підтягує цей CLAUDE.md (+~3k токенів на кожен виклик).
   У лог пишеться usage кожного виклику (`вхід … (кеш …), вихід …, ходів …, ≈$…`) — по ньому видно витрати.
+- **Без меблів — не надсилати** (вимога користувача): обов'язкова вимога в `criteria.md` + `isUnfurnished`
+  (`analyze/index.ts`) за структурованими полями моделі: `extracted.furnished = 'no'` (текст, через `enforceMustHave`) або
+  `PhotoResult.furnished = 'no'` (усі житлові кімнати на фото порожні — навіть якщо текст каже
+  «частково мебльована» чи на кухні є стіл; кухня, техніка й вбудовані шафи — не меблі).
+  `partly` і `null` проходять. У топ такі теж не потрапляють, навіть зі статусом `notified`. Старі оцінки фото без поля
+  `furnished` з кешу не беруться — фото оцінюються заново.
 - **Відсіювання робить лише AI, не код** (вимога користувача): жодних regex-фільтрів за заголовком тощо — краще
   пропустити зайве оголошення, ніж помилково відкинути підхоже. З тієї ж причини в промпті: сумнів → `maybe`, не `no`.
 - Після змін у `prompts/text.md` або `criteria.md` — перевірити на оголошеннях з БД, що вердикти не поїхали
@@ -178,7 +203,8 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock
   `--sync` — звірка з сайтом (вручну: `npm run sync`, `schedule.sh sync`, кнопка плагіна): після звичайного прогону
   кожен запис міста з `last_seen` < початку прогону перевіряється через `isAlive`; `false` → `removeListing`,
   `true`/`null` → лишається. Не виконується, якщо пошук упав; у dry-run не видаляє. Результат — рядок у підсумку
-  Telegram і `meta.sync:last` (JSON `{at, checked, removed, alive, unknown}`, читає плагін). У щогодинний прогін
-  не ввімкнена навмисно (користувач хотів ручний запуск).
+  Telegram і `meta.sync:last` (JSON `{at, checked, removed, alive, unknown}`, читає плагін).
+  **Автозвірка раз на добу** (рішення користувача): плановий прогін (`RUN_TRIGGER=launchd`, не dry-run) робить її сам,
+  якщо `syncDue(meta.sync:last)` — звірки не було або вона старша за 24 год. Ручна кнопка лишається і теж оновлює `sync:last`.
   Разовий аналіз міста — сабагент `.claude/agents/rent-city-scan.md`.
 - **Нове поле в аналізі** — схема в `schemas.ts` + інструкція в `prompts/*.md` + (за потреби) `buildCaption`.

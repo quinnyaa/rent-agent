@@ -17,6 +17,12 @@ Look at every single photo before answering: a room is often shown only once, ne
 - `kitchen`, `bathroom`, `windows` (plastic/wooden, condition), `light` (how bright), `furniture`
   (how furnished, condition of the furniture) — briefly. Base each one on all the photos that show it.
   Write "не видно на фото" only after checking every photo and finding none that shows it.
+- `furnished` — judge by the living room and bedrooms only; a kitchen unit, appliances, bathroom fittings and built-in
+  wardrobes do NOT count as furniture:
+  "no" — these rooms are shown and all of them are empty (no bed, sofa, table or other movable furniture), even if
+  the listing text says "partly furnished" or the kitchen has a table and chairs;
+  "partly" — at least one of these rooms has some movable furniture, but another is empty or the basics are missing; "yes" — furnished;
+  `null` — these rooms aren't shown, or you can't tell. When in doubt between "no" and anything else, don't choose "no".
 - `red_flags` — up to ~80 characters each; anything concerning: damp/mould, very old condition, photos of a different apartment,
   stock/rendered photos, only facade photos, mismatch with the text (e.g. the text says "furnished" but the rooms are empty).
   A missing room (no bathroom / kitchen / bedroom photo) is a red flag only if none of the {{photo_count}} photos shows it.
@@ -45,6 +51,7 @@ Return ONLY the JSON object, with no explanations and no markdown:
   "windows": string,
   "light": string,
   "furniture": string,
+  "furnished": "yes" | "partly" | "no" | null,
   "red_flags": string[],
   "photos_look_real": boolean,
   "seen": { "dishwasher": true | null, "washing_machine": true | null, "air_conditioning": true | null, "balcony": true | null },

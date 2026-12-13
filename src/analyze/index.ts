@@ -42,29 +42,34 @@ export function buildTextPrompt(l: Listing, priceChange?: PriceChange, city: str
 
 type Log = (msg: string) => void;
 
-// Текстовий аналіз завжди на sonnet; CLAUDE_MODEL/--model стосуються лише фото (там haiku за замовчуванням).
+// Модель для тексту — з налаштувань (src/settings.ts: --text-model / CLAUDE_TEXT_MODEL / data/settings.env), типово sonnet.
 // Без «роздумів»: на замірах утричі дешевше і вп'ятеро швидше, ніж effort high з роздумами. Замість роздумів модель
 // заповнює must_have (перевірка кожної обов'язкової вимоги) перед вердиктом. Effort без роздумів на вартість
-// не впливає (заміри low/high/max однакові) — тому max.
-const TEXT_MODEL = 'sonnet';
+// не впливає (заміри low/high/max однакові) — тому max. `--effort max` CLI приймає для всіх трьох моделей
+// (перевірено на haiku 2026-12-07: виклик проходить без помилки).
 const TEXT_EFFORT = 'max';
 
-export async function analyzeText(l: Listing, priceChange: PriceChange | undefined, city: string, log?: Log): Promise<TextResult> {
+export async function analyzeText(l: Listing, priceChange: PriceChange | undefined, city: string, model: string, log?: Log): Promise<TextResult> {
   const result = await askJson(buildTextPrompt(l, priceChange, city), TextResultSchema, {
-    model: TEXT_MODEL, effort: TEXT_EFFORT, thinking: false, timeoutMs: 180_000, tag: 'текст', log,
+    model, effort: TEXT_EFFORT, thinking: false, timeoutMs: 180_000, tag: 'текст', log,
   });
   return enforceMustHave(result);
 }
 
-/** Якщо модель сама позначила обов'язкову вимогу як невиконану, а вердикт дала інший — вердикт `no`. */
+/**
+ * Квартира без меблів — за висновком моделі з тексту або з фото (не за ключовими словами). Такі не надсилаємо і не
+ * показуємо в топі. «Частково» і «невідомо» — не відмова.
+ */
+export const isUnfurnished = (text: TextResult, photo?: PhotoResult): boolean =>
+  text.extracted.furnished === 'no' || photo?.furnished === 'no';
+
+/** Якщо модель сама позначила обов'язкову вимогу як невиконану або квартиру як немебльовану, а вердикт дала інший — вердикт `no`. */
 export function enforceMustHave(r: TextResult): TextResult {
-  const failed = (r.must_have ?? []).filter((m) => m.met === false);
-  if (!failed.length || r.verdict === 'no') return r;
-  return {
-    ...r,
-    verdict: 'no',
-    red_flags: [...failed.map((m) => `Не виконано: ${m.requirement} — ${m.evidence}`), ...r.red_flags],
-  };
+  if (r.verdict === 'no') return r;
+  const failed = (r.must_have ?? []).filter((m) => m.met === false).map((m) => `Не виконано: ${m.requirement} — ${m.evidence}`);
+  if (!failed.length && isUnfurnished(r)) failed.push('Не виконано: квартира без меблів');
+  if (!failed.length) return r;
+  return { ...r, verdict: 'no', red_flags: [...failed, ...r.red_flags] };
 }
 
 /** Усі фото оголошення йдуть прямо в повідомленні (зменшені до 768 px), без інструментів — один хід. */

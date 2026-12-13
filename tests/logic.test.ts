@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { buildTextPrompt, enforceMustHave, fillTemplate } from '../src/analyze/index.ts';
-import { TextResultSchema, type PhotoResult, type TextResult } from '../src/analyze/schemas.ts';
+import { buildTextPrompt, enforceMustHave, fillTemplate, isUnfurnished } from '../src/analyze/index.ts';
+import { PhotoResultSchema, TextResultSchema, type PhotoResult, type TextResult } from '../src/analyze/schemas.ts';
 import { extractJson } from '../src/claude.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync } from 'node:fs';
@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { Db, type ListingRow } from '../src/db.ts';
 import type { ListingSummary } from '../src/sources/types.ts';
 import { buildCaption, DISHWASHER_BONUS, formatTop, pickPhotos, rankTop, topScore } from '../src/telegram.ts';
-import { syncGone, syncLine } from '../src/sync.ts';
+import { AUTO_SYNC_INTERVAL_MS, syncDue, syncGone, syncLine } from '../src/sync.ts';
 import { duplicateNote, findTwin, isDuplicateNote, MIN_FINGERPRINT, textFingerprint, twinOutcome } from '../src/dedup.ts';
 
 const text: TextResult = {
@@ -160,6 +160,26 @@ describe('enforceMustHave', () => {
   it('null (невідомо) і старі записи без must_have не чіпає', () => {
     expect(enforceMustHave({ ...text, must_have: [{ requirement: 'x', met: null, evidence: '' }] }).verdict).toBe('yes');
     expect(enforceMustHave(text).verdict).toBe('yes');
+  });
+  it('furnished: no → вердикт no, навіть якщо модель не позначила вимогу', () => {
+    const r = enforceMustHave({ ...text, extracted: { ...text.extracted, furnished: 'no' } });
+    expect(r.verdict).toBe('no');
+    expect(r.red_flags[0]).toContain('без меблів');
+  });
+});
+
+describe('isUnfurnished', () => {
+  const withText = (furnished: string | null) => ({ ...text, extracted: { ...text.extracted, furnished } });
+  it('без меблів за текстом або за фото', () => {
+    expect(isUnfurnished(withText('no'))).toBe(true);
+    expect(isUnfurnished(withText(null), { ...photo, furnished: 'no' })).toBe(true);
+    expect(isUnfurnished(withText('yes'), { ...photo, furnished: 'no' })).toBe(true);
+  });
+  it('частково, невідомо і старі оцінки фото без поля — не відмова', () => {
+    expect(isUnfurnished(withText('partly'), { ...photo, furnished: 'partly' })).toBe(false);
+    expect(isUnfurnished(withText(null), { ...photo, furnished: null })).toBe(false);
+    expect(isUnfurnished(withText(null), photo)).toBe(false);
+    expect(PhotoResultSchema.safeParse(photo).success).toBe(true);
   });
 });
 
@@ -397,5 +417,25 @@ describe('топ окремо для кожного сайту', () => {
     expect(first).toMatch(/^🏆 <b>Топ-1 зараз · bazos<\/b> \(за вимогами і фото, без ціни\)\n<i>/);
     expect(second).toMatch(/^🏆 <b>Топ-1 зараз · nehnutelnosti<\/b> \(за вимогами і фото, без ціни\)\n\n1\. /);
     expect(second).not.toContain('<i>');
+  });
+});
+
+describe('щодобова автозвірка (syncDue)', () => {
+  const now = new Date('2026-12-07T12:00:00Z');
+  const last = (at: unknown) => JSON.stringify({ at, checked: 1, removed: 0, alive: 1, unknown: 0 });
+  it('звірки ще не було або запис зіпсований — пора', () => {
+    expect(syncDue(undefined, now)).toBe(true);
+    expect(syncDue('', now)).toBe(true);
+    expect(syncDue('не json', now)).toBe(true);
+    expect(syncDue('null', now)).toBe(true);
+    expect(syncDue(JSON.stringify({ checked: 3 }), now)).toBe(true);
+    expect(syncDue(last('вчора'), now)).toBe(true);
+  });
+  it('менше доби тому — ні, доба і більше — так', () => {
+    expect(AUTO_SYNC_INTERVAL_MS).toBe(24 * 3600_000);
+    expect(syncDue(last('2026-12-06T12:00:01Z'), now)).toBe(false);
+    expect(syncDue(last('2026-12-07T11:00:00Z'), now)).toBe(false);
+    expect(syncDue(last('2026-12-06T12:00:00Z'), now)).toBe(true);
+    expect(syncDue(last('2026-12-01T00:00:00Z'), now)).toBe(true);
   });
 });
