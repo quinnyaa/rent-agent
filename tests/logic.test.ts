@@ -52,6 +52,8 @@ describe('схема тексту', () => {
 describe('buildCaption', () => {
   it('формує підпис у потрібному форматі', () => {
     const c = buildCaption(row, text, photo);
+    expect(c.startsWith(`📍 ${row.city}\n🏠 `)).toBe(true);
+    expect(formatTop([{ row, text, photo }], undefined, { city: 'Košice', site: 'bazos' })).toContain('Топ-1 зараз · Košice · bazos');
     expect(c).toContain('🏠 2-кімн. · 50 м² · Starý Juh\n💶 550 € + 140 € = 690 €\n💰 Застава: 1100 €');
     expect(c).toContain('🔥 Опалення: газовий котел');
     expect(c).toContain('🍽 Посудомийка: не вказано');

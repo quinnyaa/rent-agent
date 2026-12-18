@@ -10,6 +10,9 @@
 #   scripts/schedule.sh run-now            — прогін зараз у фоні; працює і з вимкненим автозапуском
 #   scripts/schedule.sh sync               — прогін зі звіркою: нові з пошуку + видалення зниклих із БД (у фоні)
 #   scripts/schedule.sh model [text|photo sonnet|opus|haiku] — модель для тексту/фото (data/settings.env); без аргументів — поточні
+#   scripts/schedule.sh effort [text|photo low|medium|high|xhigh|max|default] — effort для тексту/фото (там само);
+#                                                   default — повернути типове (текст max, фото — на розсуд CLI)
+#   scripts/schedule.sh city [poprad|kosice]      — місто пошуку для всіх прогонів (там само); без аргументів — поточне
 set -eu
 LABEL="com.rentagent.poprad"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -100,6 +103,17 @@ load_quiet() {
   # Не лишати розклад вимкненим через збій: завантажуємо звичайний plist (з ним буде позачерговий прогін)
   echo "Тихе завантаження не вдалося — завантажую звичайний plist (буде прогін зараз)" >&2
   launchctl bootstrap "$DOMAIN" "$PLIST"
+}
+
+# Записати KEY=value у settings.env; порожнє значення — прибрати ключ.
+# Атомарно: тимчасовий файл у тій самій папці + mv — прогін не прочитає напівзаписаний файл
+save_setting() {
+  local tmp
+  mkdir -p "$DIR/data"
+  tmp="$(mktemp "$DIR/data/.settings.XXXXXX")"
+  { grep -v "^$1=" "$SETTINGS" 2>/dev/null || true; [ -z "$2" ] || echo "$1=$2"; } > "$tmp"
+  chmod 644 "$tmp"
+  mv "$tmp" "$SETTINGS"
 }
 
 plist_interval_min() {
@@ -206,14 +220,43 @@ case "${1:-}" in
       sonnet|opus|haiku) ;;
       *) echo "Модель має бути: sonnet | opus | haiku" >&2; exit 2 ;;
     esac
-    mkdir -p "$DIR/data"
-    # Атомарно: тимчасовий файл у тій самій папці + mv — прогін не прочитає напівзаписаний файл
-    TMP="$(mktemp "$DIR/data/.settings.XXXXXX")"
-    { grep -v "^$KEY=" "$SETTINGS" 2>/dev/null || true; echo "$KEY=$3"; } > "$TMP"
-    chmod 644 "$TMP"
-    mv "$TMP" "$SETTINGS"
+    save_setting "$KEY" "$3"
     echo "Модель $([ "$2" = text ] && echo тексту || echo фото): $3 — діє з наступного прогону"
     ;;
+  effort)
+    if [ $# -eq 1 ]; then
+      TEXT="$(sed -n 's/^TEXT_EFFORT=//p' "$SETTINGS" 2>/dev/null | tail -1)"
+      PHOTO="$(sed -n 's/^PHOTO_EFFORT=//p' "$SETTINGS" 2>/dev/null | tail -1)"
+      echo "Effort тексту: ${TEXT:-max}, effort фото: ${PHOTO:-типовий CLI} ($SETTINGS)"
+      exit 0
+    fi
+    case "${2:-}" in
+      text) KEY="TEXT_EFFORT" ;;
+      photo) KEY="PHOTO_EFFORT" ;;
+      *) echo "Використання: schedule.sh effort text|photo low|medium|high|xhigh|max|default" >&2; exit 2 ;;
+    esac
+    case "${3:-}" in
+      low|medium|high|xhigh|max) VALUE="$3" ;;
+      default) VALUE="" ;;
+      *) echo "Effort має бути: low | medium | high | xhigh | max | default" >&2; exit 2 ;;
+    esac
+    save_setting "$KEY" "$VALUE"
+    echo "Effort $([ "$2" = text ] && echo тексту || echo фото): $3 — діє з наступного прогону"
+    ;;
+  city)
+    if [ $# -eq 1 ]; then
+      CUR="$(sed -n 's/^CITY=//p' "$SETTINGS" 2>/dev/null | tail -1)"
+      echo "Місто: ${CUR:-poprad} ($SETTINGS)"
+      exit 0
+    fi
+    # Ключі — з CITIES у src/cities.ts; у плагіні показуються лише ті, що в його CITY_KEYS
+    case "${2:-}" in
+      poprad|kosice|mikulas|bratislava) ;;
+      *) echo "Місто має бути: poprad | kosice | mikulas | bratislava" >&2; exit 2 ;;
+    esac
+    save_setting CITY "$2"
+    echo "Місто: $2 — діє з наступного прогону"
+    ;;
   *)
-    sed -n '2,12p' "$0"; exit 1 ;;
+    sed -n '2,15p' "$0"; exit 1 ;;
 esac

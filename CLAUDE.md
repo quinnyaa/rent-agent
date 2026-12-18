@@ -37,10 +37,10 @@ src/analyze/index.ts    analyzeText / analyzePhotos: підставляє criter
 src/analyze/schemas.ts  zod-схеми TextResult / PhotoResult (те, що повертає модель і зберігається в БД як JSON)
 src/claude.ts           spawn `claude -p`: семафор CLAUDE_PARALLEL, детект ліміту, extractJson, askJson (1 повтор при невалідному JSON)
 src/http.ts             ВСІ запити до сайтів через одну послідовну чергу з паузами (сторінки 2–5 с, фото 0.5–1 с), 1 повтор; лише https і домени з ALLOWED_DOMAINS, стеля розміру відповіді
-src/settings.ts         моделі тексту/фото: data/settings.env (KEY=value), білий список sonnet|opus|haiku, пріоритет CLI > env > файл > типове
+src/settings.ts         моделі й effort тексту/фото: data/settings.env (KEY=value), білі списки sonnet|opus|haiku і low…max, пріоритет CLI (лише моделі) > env > файл > типове
 src/env.ts              intSetting / envInt: цілі числа з env і аргументів у межах, сміття → типове значення з попередженням
 src/db.ts               SQLite: таблиці listings, runs, meta; статуси й переходи
-src/photos.ts           усі фото (до 20) → data/photos/<source>-<id>/01.jpg… (1024 px, для Telegram); encodeForModel → 768 px base64
+src/photos.ts           перші фото (до 15) → data/photos/<source>-<id>/01.jpg… (1024 px, для Telegram); encodeForModel → 768 px base64
 src/telegram.ts         TelegramNotifier / ConsoleNotifier, buildCaption (≤1024 симв.: блок фактів factLines + плюси/мінуси), pickPhotos, rankTop, formatTop
 src/shortlist.ts        дописує підхожі в shortlist.md
 src/sync.ts             syncGone / syncLine: звірка (перевірка сторінок оголошень, яких немає в пошуку); syncDue — чи пора щодобовій автозвірці
@@ -58,10 +58,10 @@ scripts/run.sh          обгортка прогону: PATH, RUN_TRIGGER (бе
                         лог у data/logs/YYYY-MM-DD.log, ротація 30 днів
 scripts/schedule.sh     керування launchd-агентом com.rentagent.poprad: interval 60|180|300|1440 (без позачергового прогону),
                         enable/disable/status/install/uninstall; run-now і sync — run.sh у фоні повз launchd (RUN_TRIGGER=manual);
-                        model text|photo sonnet|opus|haiku — пише data/settings.env атомарно
+                        model text|photo sonnet|opus|haiku і effort text|photo low…max|default — пишуть data/settings.env атомарно
 scripts/claude-login.sh `claude auth login` для кнопки «Увійти в Claude…» у плагіні
 scripts/swiftbar/       плагін рядка меню; читає data/rent.db, data/run.lock, data/settings.env, data/schedule.loaded і логи;
-                        підменю «Розклад», «Модель тексту», «Модель фото»
+                        підменю «Місто», «Розклад», «Модель тексту», «Effort тексту», «Модель фото», «Effort фото»
 .github/                CI (typecheck, тести, npm audit на push/PR) і Dependabot
 docs/source-bazos.md    опис розмітки bazos (селектори, URL, пагінація) — звіряти при поломці парсера
 docs/source-nehnutelnosti.md  опис nehnutelnosti.sk: robots.txt, формат вбудованих даних, categories, пагінація, фото, видалені
@@ -69,7 +69,7 @@ docs/prompts/           ТЗ-промпти, якими будувалися ч�
 fixtures/               збережений HTML для тестів парсерів (імена продавців/телефони замінено заглушками — так само робити з новими);
                         nehnutelnosti-* обрізані до вбудованих даних (сторінка важить 0.4–0.8 МБ)
 tests/bin/fake-claude.mjs  фейковий `claude` для тестів (підставляється через CLAUDE_BIN)
-data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings.env (моделі), schedule.loaded (коли агента завантажено)
+data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings.env (моделі, effort), schedule.loaded (коли агента завантажено)
 ```
 
 ## Конвеєр обробки одного оголошення (`Runner.process`)
@@ -80,10 +80,11 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
 2. `fetchListing` → 404/410 або редирект на пошук (bazos.ts кидає `HttpError(410)`, якщо кінцева URL не `/inzerat/<id>/`)
    = оголошення **видаляється з БД** разом із фото (`removeListing`); інша помилка = `pending_analysis`.
    Далі — перевірка на дублікат з іншого сайту (`Runner.duplicate`, див. інваріанти): дублікат далі не йде.
-3. Текст: модель з налаштувань (типово `sonnet`), **без роздумів, `effort max`** (`analyze/index.ts`). `verdict=no` → `rejected`.
+3. Текст: модель з налаштувань (типово `sonnet`), **без роздумів**, effort з налаштувань (типово `max`). `verdict=no` → `rejected`.
 4. Без фото → `rejected` («немає фото»).
-5. Фото: моделі йдуть **усі** фото оголошення (`MAX_PHOTOS = 20` — лише запобіжник), не перші кілька — інакше висновки
-   на кшталт «ванна не показана» хибні (вимога користувача). Якщо список URL не змінився, на диску є всі фото й оцінка має поле `furnished` —
+5. Фото: моделі йдуть перші 15 фото оголошення (`MAX_PHOTOS = 15`, вибір користувача). Якщо ванної чи душа серед них
+   немає — модель це зазначає, але бал не знижує; ціна й інші умови з тексту на оцінку фото не впливають (вимоги
+   користувача, `prompts/photos.md`). Якщо список URL не змінився, на диску є всі фото й оцінка має поле `furnished` —
    береться попередня оцінка без виклику Claude. Модель для фото — з налаштувань (типово `haiku`). `score < PHOTO_SCORE_MIN` → `rejected`; без меблів (`isUnfurnished`) → `rejected` (`фото N/10: без меблів — …`).
 6. `matched` → `deliver` (Telegram + shortlist) → `notified`. Збій Telegram лишає `matched`, наступний запуск дошле.
 
@@ -102,8 +103,12 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
   фото `--model` (стара назва) > `CLAUDE_MODEL` > `PHOTO_MODEL` у файлі > `haiku`. Лише `sonnet|opus|haiku`; сміття —
   попередження і наступне джерело. Файл читається на кожному прогоні, пише його плагін / `schedule.sh model` (тимчасовий
   файл + `mv`). Env перекриває вибір у плагіні — тому `CLAUDE_MODEL` у `.env` закоментований; при розбіжності в лозі
-  попередження. `--effort max` приймають усі три моделі (перевірено на haiku). Зміна моделі фото **не** переоцінює старі
-  (кеш фото) — для цього `--recheck` або `UPDATE … SET status='new'`. Рядки `старт:` / `готово:` і підсумок Telegram показують обидві моделі.
+  попередження. Зміна моделі фото **не** переоцінює старі
+  (кеш фото) — для цього `--recheck` або `UPDATE … SET status='new'`. Рядки `старт:` / `готово:` і підсумок Telegram показують обидві моделі й effort.
+- **Effort** (`resolveEfforts`): текст `CLAUDE_TEXT_EFFORT` > `TEXT_EFFORT` у файлі > `max`; фото `CLAUDE_PHOTO_EFFORT` >
+  `PHOTO_EFFORT` > не задано (`--effort` не передається, рівень обирає CLI). `default` у `schedule.sh effort` прибирає ключ.
+  Усі п'ять рівнів (`low|medium|high|xhigh|max`) приймають усі три моделі (перевірено 2026-12-13). Текст іде без роздумів,
+  тож effort на його вартість майже не впливає — не вмикати роздуми заради цього. Старі оцінки фото зміна effort теж не переоцінює.
 - **Хто запустив** — env `RUN_TRIGGER` (не CLI-аргумент: `parseArgs` строгий): `launchd` (run.sh без аргументів),
   `manual` (плагін: run-now / sync), порожньо — термінал. Від нього залежать автозвірка і `meta.run:last_scheduled`
   (від нього плагін рахує «Наступний»; ручні прогони таймер launchd не зсувають).
@@ -198,7 +203,9 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
   `supports(city)`. `fetchListing` має кидати `HttpError` 404/410 для видалених; `isAlive` повертає `null`, якщо перевірити не вдалося.
 - **Фільтр пошуку / нове місто** — `bazosQuery` у `src/cities.ts` (канонічна форма без `rubriky`/`Submit`/`crp`/`kitx`,
   інакше ламаються сторінки 2+) і, за бажання, `nehnutelnostiPath` (шлях із query з адресного рядка, без `page=` і `order=`;
-  фільтр користувача — категорії, ціни — не «чистити»); вибір — `--city <key>` / env `CITY`. `--digest` — без поштучних повідомлень, лише підсумок з топ-10.
+  фільтр користувача — категорії, ціни — не «чистити»); вибір — `--city <key>` > env `CITY` > `CITY` у `data/settings.env` (плагін, `schedule.sh city`) > poprad (`resolveCityKey`);
+  у плагіні — лише міста з `CITY_KEYS` (poprad, kosice), запити плагіна до БД ідуть по обраному місту. Назва міста є в
+  кожному повідомленні Telegram (підпис `📍`, підсумок, топ, heartbeat, алерти). `--digest` — без поштучних повідомлень, лише підсумок з топ-10.
   `--recheck id1,id2` — примусово прогнати заново оголошення з БД (без кешу фото), навіть якщо їх немає в пошуку.
   `--sync` — звірка з сайтом (вручну: `npm run sync`, `schedule.sh sync`, кнопка плагіна): після звичайного прогону
   кожен запис міста з `last_seen` < початку прогону перевіряється через `isAlive`; `false` → `removeListing`,

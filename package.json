@@ -22,7 +22,8 @@
     "schedule:run-now": "bash scripts/schedule.sh run-now",
     "schedule:sync": "bash scripts/schedule.sh sync",
     "schedule:interval": "bash scripts/schedule.sh interval",
-    "schedule:model": "bash scripts/schedule.sh model"
+    "schedule:model": "bash scripts/schedule.sh model",
+    "schedule:effort": "bash scripts/schedule.sh effort"
   },
   "dependencies": {
     "cheerio": "^1.2.0",

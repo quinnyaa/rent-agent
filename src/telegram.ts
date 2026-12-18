@@ -91,6 +91,7 @@ export function factLines(row: ListingRow, ex: Extracted, seen?: Seen): string[]
   const posted = row.posted_date?.replace(/\s+/g, '') || null;
 
   return [
+    `📍 ${row.city}`,
     `🏠 ${title}`,
     posted ? `🗓 На сайті з ${posted}` : null,
     `💶 ${priceLine(row, ex)}`,
@@ -260,7 +261,7 @@ const TOP_LEGEND = '♨️ підлогове · 🍽 посудомийка · 
  * (у другому й наступних топах, щоб не повторювати).
  */
 export const topKey = (row: ListingRow) => `${row.source}:${row.id}`;
-export function formatTop(items: RankedListing[], seenIds?: Set<string>, opts: { site?: string; legend?: boolean } = {}): string {
+export function formatTop(items: RankedListing[], seenIds?: Set<string>, opts: { city?: string; site?: string; legend?: boolean } = {}): string {
   if (items.length === 0) return '';
   const entries = items.map((item, i) => {
     const { row, text, photo } = item;
@@ -288,7 +289,7 @@ export function formatTop(items: RankedListing[], seenIds?: Set<string>, opts: {
     ].filter(Boolean).join(' · ');
     return `${i + 1}. ${isNew ? '<b>NEW</b> ' : ''}<a href="${escapeHtml(row.url)}">${escapeHtml(title)}</a>\n      ${details}`;
   });
-  const site = opts.site ? ` · ${escapeHtml(opts.site)}` : '';
+  const site = [opts.city, opts.site].filter(Boolean).map((p) => ` · ${escapeHtml(p!)}`).join('');
   const legend = opts.legend === false ? '' : `\n<i>${TOP_LEGEND}</i>`;
   return `🏆 <b>Топ-${items.length} зараз${site}</b> (за вимогами і фото, без ціни)${legend}\n\n${entries.join('\n\n')}`;
 }

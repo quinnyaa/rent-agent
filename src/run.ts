@@ -14,7 +14,7 @@ import { envInt, intSetting } from './env.ts';
 import { HttpError } from './http.ts';
 import { acquireLock } from './lock.ts';
 import { downloadPhotos, listPhotos, MAX_PHOTOS, photoDir } from './photos.ts';
-import { readSettingsFile, resolveModels, settingsFile } from './settings.ts';
+import { describeChoice, readSettingsFile, resolveCityKey, resolveEfforts, resolveModels, settingsFile } from './settings.ts';
 import { appendShortlist } from './shortlist.ts';
 import { sources, sourcesFor } from './sources/index.ts';
 import { syncDue, syncGone, syncLine, type SyncResult } from './sync.ts';
@@ -68,10 +68,16 @@ if (Number.isNaN(LIMIT)) {
   process.exit(2);
 }
 /** Моделі тексту й фото: CLI > env > data/settings.env (плагін, schedule.sh model) > типові sonnet / haiku. */
-const MODELS = resolveModels({ cliText: args['text-model'], cliPhoto: args.model, file: readSettingsFile(settingsFile(DATA_DIR)) });
-const MODELS_LINE = `текст ${MODELS.text}, фото ${MODELS.photo}`;
-/** Місто пошуку: фільтр bazos, {{city}} у промптах, listings.city. Топ і досилання — лише в межах міста. */
-const CITY = getCity(args.city ?? process.env.CITY);
+const SETTINGS = readSettingsFile(settingsFile(DATA_DIR));
+const MODELS = resolveModels({ cliText: args['text-model'], cliPhoto: args.model, file: SETTINGS });
+/** Effort тексту й фото: env > data/settings.env (плагін, schedule.sh effort) > типові max / не задано. */
+const EFFORTS = resolveEfforts({ file: SETTINGS });
+const MODELS_LINE = describeChoice(MODELS, EFFORTS);
+/**
+ * Місто пошуку: фільтр bazos, {{city}} у промптах, listings.city. Топ і досилання — лише в межах міста.
+ * `--city` > env CITY > data/settings.env CITY (плагін, schedule.sh city) > poprad.
+ */
+const CITY = getCity(resolveCityKey({ cli: args.city, file: SETTINGS }));
 const PHOTO_SCORE_MIN = envInt('PHOTO_SCORE_MIN', 5, 1, 10);
 const FIRST_RUN_LIMIT = envInt('FIRST_RUN_LIMIT', 40, 0, 100_000);
 const HEARTBEAT_HOUR = envInt('HEARTBEAT_HOUR', 20, 0, 23);
@@ -175,7 +181,7 @@ class Runner {
       }
       if (top.length === 0) continue;
       current.push(...top.map((t) => topKey(t.row)));
-      messages.push(formatTop(top, prevRaw ? new Set(seen) : undefined, { site: name, legend: messages.length === 0 }));
+      messages.push(formatTop(top, prevRaw ? new Set(seen) : undefined, { city: CITY.name, site: name, legend: messages.length === 0 }));
     }
     this.pendingTopSeen = [...seen.filter((k) => !current.includes(k)), ...current].slice(-TOP_SEEN_MAX);
     return messages;
@@ -186,7 +192,7 @@ class Runner {
     const last = Number(this.db.getMeta(metaKey) ?? 0);
     if (Date.now() - last < ALERT_COOLDOWN_MS) return log(`(алерт «${key}» вже надсилався нещодавно)`);
     try {
-      await this.notifier.sendMessage(`🚨 rent-agent: ${message}`);
+      await this.notifier.sendMessage(`🚨 rent-agent · ${CITY.name}: ${message}`);
       if (!DRY_RUN) this.db.setMeta(metaKey, String(Date.now()));
     } catch (err) {
       log(`не вдалося надіслати алерт: ${(err as Error).message}`);
@@ -292,7 +298,7 @@ class Runner {
     // 1. Текст
     let text: TextResult;
     try {
-      text = await analyzeText(listing, priceChange, CITY.name, MODELS.text, say);
+      text = await analyzeText(listing, priceChange, CITY.name, MODELS.text, EFFORTS.text, say);
       this.db.saveTextResult(s.source, s.id, text);
     } catch (err) {
       return this.claudeFailed(s, 'текст', err, say);
@@ -334,7 +340,7 @@ class Runner {
         return 'done';
       }
       try {
-        photo = await analyzePhotos(listing, text, dir, files, MODELS.photo, CITY.name, say);
+        photo = await analyzePhotos(listing, text, dir, files, MODELS.photo, EFFORTS.photo, CITY.name, say);
         this.db.savePhotoResult(s.source, s.id, photo);
       } catch (err) {
         return this.claudeFailed(s, 'фото', err, say);
@@ -453,7 +459,7 @@ class Runner {
       if (this.stats.seen === 0) return;
       try {
         const sync = this.syncResult ? `\n${syncLine(this.syncResult, DRY_RUN)}` : '';
-        await this.notifier.sendMessage(`🔍 Нових квартир не знайдено (у пошуку ${this.stats.seen})${sync}`);
+        await this.notifier.sendMessage(`🔍 ${CITY.name}: нових квартир не знайдено (у пошуку ${this.stats.seen})${sync}`);
         log('← Telegram: «нових не знайдено» надіслано');
       } catch (err) {
         log(`не вдалося надіслати підсумок: ${(err as Error).message}`);
@@ -461,7 +467,7 @@ class Runner {
       return;
     }
     const lines = [
-      `📊 rent-agent: у пошуку ${this.stats.seen}, проаналізовано ${o.processed}` +
+      `📊 rent-agent · ${CITY.name}: у пошуку ${this.stats.seen}, проаналізовано ${o.processed}` +
         (o.priceChanged ? ` (зі зміною ціни ${o.priceChanged})` : ''),
       `✅ підійшло: ${o.matched}`,
       `❌ не підійшло: ${o.rejected}`,
@@ -498,7 +504,7 @@ class Runner {
     const since = new Date(now.getTime() - 24 * 3600_000).toISOString();
     const st = this.db.runStatsSince(since, CITY.name);
     await this.notifier.sendMessage(
-      `💓 rent-agent за добу: запусків ${st.runs}, перевірено ${st.seen}, нових ${st.new_count}, підхожих ${st.matched}` +
+      `💓 rent-agent · ${CITY.name} за добу: запусків ${st.runs}, перевірено ${st.seen}, нових ${st.new_count}, підхожих ${st.matched}` +
         (st.errors ? `, з помилками ${st.errors}` : ''),
     );
     if (!DRY_RUN) this.db.setMeta('heartbeat', today);

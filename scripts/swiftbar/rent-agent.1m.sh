@@ -73,17 +73,31 @@ interval_name() {
 LOADED_AT=""
 [ -f "$LOADED_FILE" ] && LOADED_AT="$(/usr/bin/tr -dc '0-9TZ:.-' < "$LOADED_FILE")"
 
-# --- Моделі (data/settings.env; той самий файл читає run.ts). Лише grep/sed — файл не виконується ---
-setting() {
+# --- Моделі й effort (data/settings.env; той самий файл читає run.ts). Лише grep/sed — файл не виконується ---
+EFFORTS="low medium high xhigh max"
+setting() { # $1 — ключ, $2 — типове, $3 — дозволені значення через пробіл
   local v=""
   [ -f "$SETTINGS" ] && v="$(/usr/bin/sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$SETTINGS" | /usr/bin/tail -1 | /usr/bin/tr -dc 'a-z')"
-  case "$v" in sonnet|opus|haiku) echo "$v" ;; *) echo "$2" ;; esac
+  [ -n "$v" ] || { echo "$2"; return; }
+  case " $3 " in *" $v "*) echo "$v" ;; *) echo "$2" ;; esac
 }
-TEXT_MODEL="$(setting TEXT_MODEL sonnet)"
-PHOTO_MODEL="$(setting PHOTO_MODEL haiku)"
+TEXT_MODEL="$(setting TEXT_MODEL sonnet "sonnet opus haiku")"
+PHOTO_MODEL="$(setting PHOTO_MODEL haiku "sonnet opus haiku")"
+TEXT_EFFORT="$(setting TEXT_EFFORT max "$EFFORTS")"
+PHOTO_EFFORT="$(setting PHOTO_EFFORT default "$EFFORTS")" # default — run.ts не передає --effort, рівень обирає CLI
+# Місто пошуку: ключ як у src/cities.ts; назва — як у listings.city / runs.city (для запитів до БД)
+CITY_KEYS="poprad kosice"
+CITY="$(setting CITY poprad "$CITY_KEYS")"
+city_name() {
+  case "$1" in
+    kosice) echo "Košice" ;;
+    *) echo "Poprad" ;;
+  esac
+}
+CITY_NAME="$(city_name "$CITY")"
 
 # --- Дані з БД (одним запитом) ---
-# Лише запуски/оголошення Попраду (основний автозапуск); разові прогони інших міст (--city) не враховуються.
+# Лише запуски/оголошення обраного міста (CITY у settings.env); інші міста не враховуються.
 # Поля: id, початок (HH:MM), сьогодні?, дата, хв тому, тривалість с, завершено?, наступний (HH:MM), наступний у минулому?,
 #       запусків сьогодні, нових сьогодні, підхожих сьогодні, всього підхожих,
 #       Claude не авторизований з (дд.мм ГГ:ХХ; порожньо — усе гаразд),
@@ -92,12 +106,12 @@ ROW=""
 if [ -s "$DB" ]; then
   # Без -readonly: після закриття БД агентом файлів -wal/-shm немає, а readonly-з'єднання не може їх створити
   ROW="$(/usr/bin/sqlite3 -cmd '.timeout 300' -separator $'\x1f' "$DB" "
-    WITH last AS (SELECT * FROM runs WHERE city = 'Poprad' ORDER BY id DESC LIMIT 1),
+    WITH last AS (SELECT * FROM runs WHERE city = '${CITY_NAME}' ORDER BY id DESC LIMIT 1),
          -- Відлік наступного планового: останній прогін launchd (ручні таймер не зсувають) або завантаження агента
          n AS (SELECT max(coalesce((SELECT value FROM meta WHERE key = 'run:last_scheduled'), (SELECT started_at FROM last)),
                           '${LOADED_AT}') AS t),
          today AS (SELECT * FROM runs
-                   WHERE city = 'Poprad' AND started_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', 'localtime', 'start of day', 'utc'))
+                   WHERE city = '${CITY_NAME}' AND started_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', 'localtime', 'start of day', 'utc'))
     SELECT l.id,
            strftime('%H:%M', l.started_at, 'localtime'),
            date(l.started_at, 'localtime') = date('now', 'localtime'),
@@ -112,7 +126,7 @@ if [ -s "$DB" ]; then
            (SELECT count(*) FROM today),
            (SELECT coalesce(sum(new_count), 0) FROM today),
            (SELECT coalesce(sum(matched), 0) FROM today),
-           (SELECT count(*) FROM listings WHERE status IN ('matched', 'notified') AND city = 'Poprad'),
+           (SELECT count(*) FROM listings WHERE status IN ('matched', 'notified') AND city = '${CITY_NAME}'),
            coalesce((SELECT strftime('%d.%m %H:%M', value, 'localtime') FROM meta
                      WHERE key = 'claude:auth_failed' AND value != ''), ''),
            coalesce((SELECT strftime('%d.%m %H:%M', json_extract(value, '$.at'), 'localtime') FROM meta WHERE key = 'sync:last'), ''),
@@ -225,6 +239,16 @@ else
   echo "Звірити з сайтом | sfimage=arrow.triangle.2.circlepath bash=/bin/bash param1=\"$SCHEDULE\" param2=sync terminal=false refresh=true"
 fi
 
+# --- Місто: ✓ на поточному; діє з наступного прогону (і планового, і «Запустити зараз») ---
+echo "Місто: $CITY_NAME | sfimage=mappin.and.ellipse $TXT"
+for C in $CITY_KEYS; do
+  if [ "$C" = "$CITY" ]; then echo "--$(city_name "$C") | checked=true $TXT"
+  else echo "--$(city_name "$C") | bash=/bin/bash param1=\"$SCHEDULE\" param2=city param3=$C terminal=false refresh=true"
+  fi
+done
+echo "-----"
+echo "--Після вибору натисніть «Запустити зараз» — або дочекайтесь планового прогону | $DIM size=11"
+
 # --- Розклад: ✓ на поточному; зміна не запускає прогін. Під час прогону неактивне (перезавантаження агента вбило б його) ---
 if [ "$STATE" = "увімкнено" ] && [ -n "$INTERVAL_MIN" ]; then CUR="$INTERVAL_MIN"; else CUR="off"; fi
 if [ "$CUR" = "off" ]; then SCHED_NAME="вимкнено"; else SCHED_NAME="$(interval_name "$CUR")"; fi
@@ -259,8 +283,23 @@ model_menu() { # $1 — заголовок, $2 — text|photo, $3 — поточ
   echo "-----"
   echo "--opus витрачає ліміт підписки найшвидше, haiku — найповільніше | $DIM size=11"
 }
+effort_menu() { # $1 — заголовок, $2 — text|photo, $3 — поточний, $4 — пункти, $5 — підказка
+  local e name
+  name="$3"; [ "$3" = default ] && name="типовий"
+  echo "$1: $name | sfimage=gauge $TXT"
+  for e in $4; do
+    name="$e"; [ "$e" = default ] && name="типовий (обирає Claude CLI)"
+    if [ "$e" = "$3" ]; then echo "--$name | checked=true $TXT"
+    else echo "--$name | bash=/bin/bash param1=\"$SCHEDULE\" param2=effort param3=$2 param4=$e terminal=false refresh=true"
+    fi
+  done
+  echo "-----"
+  echo "--$5 | $DIM size=11"
+}
 model_menu "Модель тексту" text "$TEXT_MODEL"
+effort_menu "Effort тексту" text "$TEXT_EFFORT" "$EFFORTS" "Текст аналізується без роздумів, тож effort тут майже не впливає на витрати"
 model_menu "Модель фото" photo "$PHOTO_MODEL"
+effort_menu "Effort фото" photo "$PHOTO_EFFORT" "default $EFFORTS" "Що вищий effort, то довше думає модель і швидше витрачається ліміт"
 
 echo "---"
 if [ -f "$TODAY_LOG" ]; then

@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { DEFAULT_CITY } from '../cities.ts';
 import { askJson } from '../claude.ts';
 import { encodeForModel, MAX_PHOTOS } from '../photos.ts';
+import type { Effort } from '../settings.ts';
 import type { Listing } from '../sources/types.ts';
 import { PhotoResultSchema, TextResultSchema, type PhotoResult, type TextResult } from './schemas.ts';
 
@@ -45,13 +46,11 @@ type Log = (msg: string) => void;
 // Модель для тексту — з налаштувань (src/settings.ts: --text-model / CLAUDE_TEXT_MODEL / data/settings.env), типово sonnet.
 // Без «роздумів»: на замірах утричі дешевше і вп'ятеро швидше, ніж effort high з роздумами. Замість роздумів модель
 // заповнює must_have (перевірка кожної обов'язкової вимоги) перед вердиктом. Effort без роздумів на вартість
-// не впливає (заміри low/high/max однакові) — тому max. `--effort max` CLI приймає для всіх трьох моделей
-// (перевірено на haiku 2026-12-07: виклик проходить без помилки).
-const TEXT_EFFORT = 'max';
+// не впливає (заміри low/high/max однакові) — тому типово max; змінюється в налаштуваннях (resolveEfforts).
 
-export async function analyzeText(l: Listing, priceChange: PriceChange | undefined, city: string, model: string, log?: Log): Promise<TextResult> {
+export async function analyzeText(l: Listing, priceChange: PriceChange | undefined, city: string, model: string, effort: Effort, log?: Log): Promise<TextResult> {
   const result = await askJson(buildTextPrompt(l, priceChange, city), TextResultSchema, {
-    model, effort: TEXT_EFFORT, thinking: false, timeoutMs: 180_000, tag: 'текст', log,
+    model, effort, thinking: false, timeoutMs: 180_000, tag: 'текст', log,
   });
   return enforceMustHave(result);
 }
@@ -72,8 +71,8 @@ export function enforceMustHave(r: TextResult): TextResult {
   return { ...r, verdict: 'no', red_flags: [...failed, ...r.red_flags] };
 }
 
-/** Усі фото оголошення йдуть прямо в повідомленні (зменшені до 768 px), без інструментів — один хід. */
-export async function analyzePhotos(l: Listing, text: TextResult, photoDir: string, files: string[], model: string, city: string, log?: Log): Promise<PhotoResult> {
+/** Усі фото оголошення йдуть прямо в повідомленні (зменшені до 768 px), без інструментів — один хід. `effort` undefined — рівень обирає CLI. */
+export async function analyzePhotos(l: Listing, text: TextResult, photoDir: string, files: string[], model: string, effort: Effort | undefined, city: string, log?: Log): Promise<PhotoResult> {
   const used = files.slice(0, MAX_PHOTOS);
   const prompt = fillTemplate(read('prompts/photos.md'), {
     city,
@@ -82,5 +81,5 @@ export async function analyzePhotos(l: Listing, text: TextResult, photoDir: stri
     criteria: criteria(city),
   });
   const images = await Promise.all(used.map((f) => encodeForModel(join(photoDir, f))));
-  return askJson(prompt, PhotoResultSchema, { model, images, timeoutMs: 600_000, tag: `фото (${used.length} шт.)`, log });
+  return askJson(prompt, PhotoResultSchema, { model, effort, images, timeoutMs: 600_000, tag: `фото (${used.length} шт.)`, log });
 }

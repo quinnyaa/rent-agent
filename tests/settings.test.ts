@@ -2,7 +2,8 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { pickModel, readSettingsFile, resolveModels, settingsFile } from '../src/settings.ts';
+import { describeChoice, pickModel, readSettingsFile, resolveCityKey, resolveEfforts, resolveModels, settingsFile } from '../src/settings.ts';
+import type { TextResult } from '../src/analyze/schemas.ts';
 import type { Listing } from '../src/sources/types.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'rent-settings-'));
@@ -53,7 +54,35 @@ describe('вибір моделей', () => {
   });
 });
 
-describe('analyzeText бере модель з налаштувань', () => {
+describe('вибір effort', () => {
+  const quiet = () => {};
+
+  it('нічого не задано → max для тексту, фото — без --effort', () => {
+    expect(resolveEfforts({ env: {}, file: {} }, quiet)).toEqual({ text: 'max', photo: undefined });
+  });
+
+  it('пріоритет: env > файл; перекриття вибору з плагіна — попередження', () => {
+    const warns: string[] = [];
+    const file = { TEXT_EFFORT: 'low', PHOTO_EFFORT: 'high' };
+    expect(resolveEfforts({ env: {}, file }, quiet)).toEqual({ text: 'low', photo: 'high' });
+    expect(resolveEfforts({ env: { CLAUDE_PHOTO_EFFORT: 'XHigh ' }, file }, (m) => warns.push(m))).toEqual({ text: 'low', photo: 'xhigh' });
+    expect(warns).toEqual([expect.stringMatching(/CLAUDE_PHOTO_EFFORT=xhigh .* перекриває PHOTO_EFFORT=high/)]);
+  });
+
+  it('сміття — попередження і типове значення', () => {
+    const warns: string[] = [];
+    expect(resolveEfforts({ env: {}, file: { TEXT_EFFORT: 'ultra', PHOTO_EFFORT: 'maximum' } }, (m) => warns.push(m))).toEqual({ text: 'max', photo: undefined });
+    expect(warns).toHaveLength(2);
+  });
+
+  it('рядок для логу й Telegram: effort фото лише якщо заданий', () => {
+    const models = { text: 'sonnet', photo: 'haiku' } as const;
+    expect(describeChoice(models, { text: 'max', photo: undefined })).toBe('текст sonnet · max, фото haiku');
+    expect(describeChoice(models, { text: 'low', photo: 'high' })).toBe('текст sonnet · low, фото haiku · high');
+  });
+});
+
+describe('analyzeText / analyzePhotos беруть модель і effort з налаштувань', () => {
   const argsFile = join(dir, 'args');
   let analyze: typeof import('../src/analyze/index.ts');
 
@@ -65,16 +94,44 @@ describe('analyzeText бере модель з налаштувань', () => {
     analyze = await import('../src/analyze/index.ts');
   });
 
-  it('передає в CLI модель тексту і effort max', async () => {
-    const listing: Listing = {
-      source: 'bazos', id: '1', url: 'https://reality.bazos.sk/inzerat/1/x.php', title: 'Byt', price: 500,
-      priceText: '500 €', location: 'Poprad', date: null, description: 'Pekný byt', photoUrls: [],
-    };
+  const listing: Listing = {
+    source: 'bazos', id: '1', url: 'https://reality.bazos.sk/inzerat/1/x.php', title: 'Byt', price: 500,
+    priceText: '500 €', location: 'Poprad', date: null, description: 'Pekný byt', photoUrls: [],
+  };
+  const lastArgs = () => JSON.parse(readFileSync(argsFile, 'utf-8').trim().split('\n').at(-1)!) as string[];
+
+  it('передає в CLI модель і effort тексту', async () => {
     const models = resolveModels({ env: {}, file: { TEXT_MODEL: 'opus' } }, () => {});
-    const r = await analyze.analyzeText(listing, undefined, 'Poprad', models.text);
+    const r = await analyze.analyzeText(listing, undefined, 'Poprad', models.text, 'high');
     expect(r.verdict).toBe('maybe');
-    const args = JSON.parse(readFileSync(argsFile, 'utf-8').trim().split('\n').at(-1)!) as string[];
+    const args = lastArgs();
     expect(args[args.indexOf('--model') + 1]).toBe('opus');
-    expect(args[args.indexOf('--effort') + 1]).toBe('max');
+    expect(args[args.indexOf('--effort') + 1]).toBe('high');
+  });
+
+  it('фото: --effort передається лише якщо заданий', async () => {
+    const text = { verdict: 'maybe', summary_uk: 'тест' } as TextResult;
+    // Фейковий CLI відповідає схемою тексту — для фото вона невалідна; тут важливі лише аргументи виклику
+    await analyze.analyzePhotos(listing, text, dir, [], 'haiku', undefined, 'Poprad').catch(() => {});
+    expect(lastArgs()).toContain('haiku');
+    expect(lastArgs()).not.toContain('--effort');
+    await analyze.analyzePhotos(listing, text, dir, [], 'haiku', 'low', 'Poprad').catch(() => {});
+    expect(lastArgs()[lastArgs().indexOf('--effort') + 1]).toBe('low');
+  });
+});
+
+describe('resolveCityKey', () => {
+  const warns: string[] = [];
+  const warn = (m: string) => warns.push(m);
+  it('--city > env CITY > settings.env CITY > poprad', () => {
+    expect(resolveCityKey({ env: {}, file: {} }, warn)).toBe('poprad');
+    expect(resolveCityKey({ env: {}, file: { CITY: 'kosice' } }, warn)).toBe('kosice');
+    expect(resolveCityKey({ env: { CITY: 'Poprad' }, file: { CITY: 'kosice' } }, warn)).toBe('poprad');
+    expect(resolveCityKey({ cli: 'mikulas', env: { CITY: 'poprad' }, file: { CITY: 'kosice' } }, warn)).toBe('mikulas');
+  });
+  it('сміття у файлі — попередження і типове місто', () => {
+    warns.length = 0;
+    expect(resolveCityKey({ env: {}, file: { CITY: 'wien' } }, warn)).toBe('poprad');
+    expect(warns.join()).toContain('wien');
   });
 });

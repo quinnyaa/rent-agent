@@ -1,5 +1,5 @@
 You are helping me choose an apartment to rent in {{city}} (Slovakia).
-Above are all {{photo_count}} photos from the listing, numbered from 1 in the order shown.
+Above are {{photo_count}} photos from the listing (all of them, or the first ones if it has more), numbered from 1 in the order shown.
 Look at every single photo before answering: a room is often shown only once, near the end of the set.
 
 # About the apartment (from the listing text)
@@ -12,7 +12,10 @@ Look at every single photo before answering: a room is often shown only once, ne
 
 # What to assess
 
-- `score` 1–10 — overall impression of the apartment in the photos, given my requirements.
+- `score` 1–10 — overall impression of the apartment in the photos, given my requirements. Price, utilities, deposit,
+  lease terms and other things that photos can't show are checked separately: they must NOT affect the score and are
+  not red flags. If no photo shows the bathroom or shower, say so in `bathroom` and `red_flags`, but do NOT lower
+  the score for it — score what the photos do show.
 - `renovation` — state of renovation (new / after reconstruction / old / needs renovation).
 - `kitchen`, `bathroom`, `windows` (plastic/wooden, condition), `light` (how bright), `furniture`
   (how furnished, condition of the furniture) — briefly. Base each one on all the photos that show it.

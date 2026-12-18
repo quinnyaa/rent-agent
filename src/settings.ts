@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { CITIES, DEFAULT_CITY } from './cities.ts';
 
 /**
- * Налаштування, які користувач змінює з плагіна SwiftBar / `schedule.sh model …`: файл `<DATA_DIR>/settings.env`
+ * Налаштування, які користувач змінює з плагіна SwiftBar / `schedule.sh model|effort …`: файл `<DATA_DIR>/settings.env`
  * (gitignored), рядки `KEY=value`. Простий формат — щоб плагін міг писати його звичайним bash без node/jq.
  * Читається на кожному прогоні, правки діють з наступного запуску.
  */
@@ -11,6 +12,14 @@ export type Model = (typeof MODELS)[number];
 
 export const DEFAULT_TEXT_MODEL: Model = 'sonnet';
 export const DEFAULT_PHOTO_MODEL: Model = 'haiku';
+
+/** Рівні `claude --effort`. */
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type Effort = (typeof EFFORTS)[number];
+
+export const DEFAULT_TEXT_EFFORT: Effort = 'max';
+/** Фото: типово `--effort` не передається — рівень обирає сам CLI. */
+export const DEFAULT_PHOTO_EFFORT = undefined;
 
 export const settingsFile = (dataDir: string) => join(dataDir, 'settings.env');
 
@@ -30,8 +39,6 @@ export function readSettingsFile(path: string): Record<string, string> {
   return out;
 }
 
-const isModel = (v: string): v is Model => (MODELS as readonly string[]).includes(v);
-
 interface Candidate {
   /** Звідки значення — для попереджень у лозі. */
   name: string;
@@ -42,14 +49,25 @@ interface Candidate {
  * Перше валідне значення з кандидатів (у порядку пріоритету). Сміття — попередження і перехід до наступного
  * кандидата (у кінці — типове значення), як `envInt`: одруківка не повинна ламати прогін.
  */
-export function pickModel(candidates: Candidate[], fallback: Model, warn: (msg: string) => void = console.warn): Model {
+function pick<T extends string, F>(candidates: Candidate[], allowed: readonly T[], what: string, fallback: F, warn: (msg: string) => void): T | F {
   for (const { name, value } of candidates) {
     const v = value?.trim().toLowerCase();
     if (!v) continue;
-    if (isModel(v)) return v;
-    warn(`${name}=${JSON.stringify(value)} — очікується одна з моделей ${MODELS.join(' | ')}; ігнорую`);
+    const found = allowed.find((a) => a === v);
+    if (found) return found;
+    warn(`${name}=${JSON.stringify(value)} — очікується ${what} ${allowed.join(' | ')}; ігнорую`);
   }
   return fallback;
+}
+
+export const pickModel = (candidates: Candidate[], fallback: Model, warn: (msg: string) => void = console.warn): Model =>
+  pick(candidates, MODELS, 'одна з моделей', fallback, warn);
+
+/** Значення з env (зокрема з .env) мовчки перекриває вибір у плагіні — кажемо про це в лозі. */
+function warnShadowed(env: NodeJS.ProcessEnv, file: Record<string, string>, envKey: string, fileKey: string, warn: (msg: string) => void) {
+  const e = env[envKey]?.trim().toLowerCase();
+  const f = file[fileKey]?.trim().toLowerCase();
+  if (e && f && e !== f) warn(`${envKey}=${e} з оточення/.env перекриває ${fileKey}=${f} з settings.env (вибір у плагіні)`);
 }
 
 export interface ModelChoice {
@@ -68,14 +86,8 @@ export function resolveModels(
 ): ModelChoice {
   const env = opts.env ?? process.env;
   const file = opts.file ?? {};
-  // Значення з env (зокрема з .env) мовчки перекриває вибір у плагіні — кажемо про це в лозі
-  const shadow = (envKey: string, fileKey: string) => {
-    const e = env[envKey]?.trim().toLowerCase();
-    const f = file[fileKey]?.trim().toLowerCase();
-    if (e && f && e !== f) warn(`${envKey}=${e} з оточення/.env перекриває ${fileKey}=${f} з settings.env (вибір у плагіні)`);
-  };
-  if (!opts.cliText) shadow('CLAUDE_TEXT_MODEL', 'TEXT_MODEL');
-  if (!opts.cliPhoto) shadow('CLAUDE_MODEL', 'PHOTO_MODEL');
+  if (!opts.cliText) warnShadowed(env, file, 'CLAUDE_TEXT_MODEL', 'TEXT_MODEL', warn);
+  if (!opts.cliPhoto) warnShadowed(env, file, 'CLAUDE_MODEL', 'PHOTO_MODEL', warn);
   return {
     text: pickModel(
       [
@@ -96,4 +108,67 @@ export function resolveModels(
       warn,
     ),
   };
+}
+
+export interface EffortChoice {
+  text: Effort;
+  /** undefined — не передавати `--effort`, рівень обирає CLI. */
+  photo: Effort | undefined;
+}
+
+/**
+ * Effort для тексту і фото. Пріоритет: env > `settings.env` > типове.
+ * Текст: `CLAUDE_TEXT_EFFORT` > `TEXT_EFFORT` у файлі > max. Фото: `CLAUDE_PHOTO_EFFORT` > `PHOTO_EFFORT` у файлі > не задано.
+ */
+export function resolveEfforts(
+  opts: { env?: NodeJS.ProcessEnv; file?: Record<string, string> },
+  warn: (msg: string) => void = console.warn,
+): EffortChoice {
+  const env = opts.env ?? process.env;
+  const file = opts.file ?? {};
+  const resolve = <F>(envKey: string, fileKey: string, fallback: F) => {
+    warnShadowed(env, file, envKey, fileKey, warn);
+    return pick(
+      [
+        { name: envKey, value: env[envKey] },
+        { name: `settings.env ${fileKey}`, value: file[fileKey] },
+      ],
+      EFFORTS,
+      'один із рівнів',
+      fallback,
+      warn,
+    );
+  };
+  return {
+    text: resolve('CLAUDE_TEXT_EFFORT', 'TEXT_EFFORT', DEFAULT_TEXT_EFFORT),
+    photo: resolve('CLAUDE_PHOTO_EFFORT', 'PHOTO_EFFORT', DEFAULT_PHOTO_EFFORT),
+  };
+}
+
+/** «текст sonnet · max, фото haiku» — для логу й підсумку в Telegram; effort фото показуємо, лише якщо його задано. */
+export const describeChoice = (models: ModelChoice, efforts: EffortChoice): string =>
+  `текст ${models.text} · ${efforts.text}, фото ${models.photo}${efforts.photo ? ` · ${efforts.photo}` : ''}`;
+
+/**
+ * Ключ міста пошуку. Пріоритет: `--city` > env `CITY` > `CITY` у `settings.env` (плагін, `schedule.sh city`) > poprad.
+ * Хибне значення з CLI — помилка (як і раніше, `getCity` у run.ts); з env чи файлу — попередження і наступне джерело.
+ */
+export function resolveCityKey(
+  opts: { cli?: string; env?: NodeJS.ProcessEnv; file?: Record<string, string> },
+  warn: (msg: string) => void = console.warn,
+): string {
+  if (opts.cli) return opts.cli;
+  const env = opts.env ?? process.env;
+  const file = opts.file ?? {};
+  warnShadowed(env, file, 'CITY', 'CITY', warn);
+  return pick(
+    [
+      { name: 'CITY', value: env.CITY },
+      { name: 'settings.env CITY', value: file.CITY },
+    ],
+    Object.keys(CITIES),
+    'одне з міст',
+    DEFAULT_CITY.key,
+    warn,
+  );
 }

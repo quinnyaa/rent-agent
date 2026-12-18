@@ -87,11 +87,12 @@ From then on only new listings and listings whose price changed are analyzed. Th
 | `TELEGRAM_CHAT_ID` | — | Chat to send to (see above) |
 | `CLAUDE_MODEL` | — | Pins the **photo** model and overrides the menu-bar choice — leave it unset unless you want that (see [Models](#models)) |
 | `CLAUDE_TEXT_MODEL` | — | Same for the **text** model |
+| `CLAUDE_TEXT_EFFORT`, `CLAUDE_PHOTO_EFFORT` | — | Pin the effort level the same way |
 | `PHOTO_SCORE_MIN` | `5` | Minimum photo score (1–10) for a listing to be sent |
 | `FIRST_RUN_LIMIT` | `40` | How many listings to analyze on the very first run |
 | `HEARTBEAT_HOUR` | `20` | After this hour (0–23) a daily "still alive" report is sent |
 | `CLAUDE_PARALLEL` | `4` | Concurrent `claude` calls. Site requests are still strictly sequential |
-| `CITY` | `poprad` | Which city from `src/cities.ts` to search (same as `--city`) |
+| `CITY` | `poprad` | Which city from `src/cities.ts` to search (same as `--city`). Overrides the city picked in the menu-bar plugin — leave it unset to use the plugin |
 | `DATA_DIR` | `data` | Alternative folder for the database, photos and `settings.env` (handy for experiments) |
 
 ### Models
@@ -107,12 +108,24 @@ npm run schedule:model -- photo sonnet
 npm run schedule:model                  # show the current choice
 ```
 
-The choice is stored in `data/settings.env` (gitignored, plain `TEXT_MODEL=…` / `PHOTO_MODEL=…` lines) and read on
-every run. Precedence, highest first: command-line flag (`--text-model`, `--model` for photos) → environment
-(`CLAUDE_TEXT_MODEL`, `CLAUDE_MODEL`, including `.env`) → `data/settings.env` → default. An unknown value is ignored
-with a warning in the log. The `старт:` line of each run's log shows which models were used.
+**Effort** is set separately for text and photos too: `low`, `medium`, `high`, `xhigh` or `max` (**Text effort** /
+**Photo effort** in the menu bar, or the commands below). Defaults: text `max`, photos — whatever the CLI picks for the
+model. For photos a higher effort lets the model think longer and can use up the limit faster. Text is analyzed with
+thinking turned off, so its effort makes almost no difference to cost.
 
-Changing the photo model does not re-score listings that were already analyzed (their photo score is cached). To
+```bash
+npm run schedule:effort -- photo high
+npm run schedule:effort -- photo default   # back to the default
+npm run schedule:effort                    # show the current choice
+```
+
+The choice is stored in `data/settings.env` (gitignored, plain `TEXT_MODEL=…` / `PHOTO_EFFORT=…` lines) and read on
+every run. Precedence, highest first: command-line flag (`--text-model`, `--model` for photos) → environment
+(`CLAUDE_TEXT_MODEL`, `CLAUDE_MODEL`, `CLAUDE_TEXT_EFFORT`, `CLAUDE_PHOTO_EFFORT`, including `.env`) →
+`data/settings.env` → default. Effort has no command-line flag. An unknown value is ignored
+with a warning in the log. The `старт:` line of each run's log shows which models and effort levels were used.
+
+Changing the photo model or effort does not re-score listings that were already analyzed (their photo score is cached). To
 re-evaluate them, use `--recheck <ids>` or reset their status (see [Troubleshooting](#troubleshooting)).
 
 ## Make it yours
@@ -123,9 +136,9 @@ The repository ships with the author's setup (Poprad, up to €750). These are t
 |---|---|---|
 | Apartment requirements | `criteria.md` | Your personal file (gitignored). Plain text, re-read on every run. Replace the price cap, the wishes and the `[TODO: …]` lines. If the file is missing, `criteria.example.md` is used |
 | City, radius, price range | `src/cities.ts` | See below |
-| Default city | `DEFAULT_CITY` in `src/cities.ts`, or `--city <key>` / `CITY` in `.env` | |
+| City | menu-bar icon → **City** (Poprad / Košice), or `bash scripts/schedule.sh city poprad\|kosice` (`data/settings.env`); `--city <key>` / `CITY` env override it | Applies to scheduled and manual runs; Telegram messages name the city |
 | Bot token, thresholds | `.env` | Gitignored |
-| Models for text and photos | menu-bar icon or `bash scripts/schedule.sh model text\|photo <model>` | See [Models](#models) |
+| Models and effort for text and photos | menu-bar icon or `bash scripts/schedule.sh model\|effort text\|photo <value>` | See [Models](#models) |
 | Schedule interval | menu-bar icon or `bash scripts/schedule.sh interval 60\|180\|300\|1440` | 60 by default |
 | launchd job name | `LABEL` in `scripts/schedule.sh` **and** `scripts/swiftbar/rent-agent.1m.sh` | `com.rentagent.poprad`. No need to change it; if you do, run `npm run schedule:uninstall` first |
 | Message language | `prompts/*.md` and the strings in `src/telegram.ts`, `src/run.ts` | The prompts ask the model to answer in Ukrainian — change that instruction for another language |
@@ -251,6 +264,7 @@ open -a SwiftBar
     start a run.
   - **Text model** and **Photo model** submenus — `sonnet` / `opus` / `haiku`, chosen separately (see
     [Models](#models)).
+  - **Text effort** and **Photo effort** submenus — `low` … `max`; photos also have "default" (the CLI decides).
 
 ## How it works
 
@@ -259,8 +273,9 @@ open -a SwiftBar
 2. **Text.** Opens the listing page and sends the full description to `claude -p` together with `criteria.md`
    (`prompts/text.md`). The model first checks each must-have requirement, then gives a verdict: `yes`, `maybe` or `no`.
    When in doubt it must answer `maybe`, not `no` — missing a good apartment is worse than looking at an extra one.
-3. **Photos.** For `yes` / `maybe`, downloads all photos (up to 20) to `data/photos/` and sends **all** of them to the
-   model in a single message (`prompts/photos.md`). Listings without photos are rejected.
+3. **Photos.** For `yes` / `maybe`, downloads the first photos (up to 15) to `data/photos/` and sends them to the
+   model in a single message (`prompts/photos.md`). Listings without photos are rejected. A missing bathroom or shower
+   photo is noted but doesn't lower the score, and price or other terms from the text don't affect it either.
    **Unfurnished apartments are never sent**: they are rejected if the model finds this in the text or sees empty rooms
    in the photos. Partly furnished ones still pass, unless all the rooms in the photos are empty. (To change this, edit `criteria.md` and `isUnfurnished` in
    `src/analyze/index.ts`.)
