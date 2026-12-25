@@ -12,7 +12,9 @@
 #   scripts/schedule.sh model [text|photo sonnet|opus|haiku] — модель для тексту/фото (data/settings.env); без аргументів — поточні
 #   scripts/schedule.sh effort [text|photo low|medium|high|xhigh|max|default] — effort для тексту/фото (там само);
 #                                                   default — повернути типове (текст max, фото — на розсуд CLI)
-#   scripts/schedule.sh city [poprad|kosice]      — місто пошуку для всіх прогонів (там само); без аргументів — поточне
+#   scripts/schedule.sh city [poprad|kosice|presov]      — місто пошуку для всіх прогонів (там само); без аргументів — поточне
+#   scripts/schedule.sh budget [місто [сума|default|ask]] — бюджет «до», €/міс., свій для кожного міста (там само);
+#                                                   default — як у src/cities.ts, ask — вікно для введення (плагін)
 set -eu
 LABEL="com.rentagent.poprad"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -114,6 +116,18 @@ save_setting() {
   { grep -v "^$1=" "$SETTINGS" 2>/dev/null || true; [ -z "$2" ] || echo "$1=$2"; } > "$tmp"
   chmod 644 "$tmp"
   mv "$tmp" "$SETTINGS"
+}
+
+# Вікно macOS із полем для суми: $1 — текст, $2 — початкове значення. Друкує введене; «Скасувати» → код 1.
+# Значення йдуть аргументами (argv), а не всередині коду AppleScript
+ask_budget() {
+  osascript - "$1" "$2" 2>/dev/null <<'OSA'
+on run argv
+  activate
+  set r to display dialog (item 1 of argv) default answer (item 2 of argv) with title "rent-agent" buttons {"Скасувати", "Зберегти"} default button 2 cancel button 1
+  return text returned of r
+end run
+OSA
 }
 
 plist_interval_min() {
@@ -251,12 +265,54 @@ case "${1:-}" in
     fi
     # Ключі — з CITIES у src/cities.ts; у плагіні показуються лише ті, що в його CITY_KEYS
     case "${2:-}" in
-      poprad|kosice|mikulas|bratislava) ;;
-      *) echo "Місто має бути: poprad | kosice | mikulas | bratislava" >&2; exit 2 ;;
+      poprad|kosice|presov|mikulas|bratislava) ;;
+      *) echo "Місто має бути: poprad | kosice | presov | mikulas | bratislava" >&2; exit 2 ;;
     esac
     save_setting CITY "$2"
     echo "Місто: $2 — діє з наступного прогону"
     ;;
+  budget)
+    CITY_KEY="${2:-$(sed -n 's/^CITY=//p' "$SETTINGS" 2>/dev/null | tail -1)}"
+    CITY_KEY="${CITY_KEY:-poprad}"
+    case "$CITY_KEY" in
+      poprad) NAME="Poprad" ;;
+      kosice) NAME="Košice" ;;
+      presov) NAME="Prešov" ;;
+      mikulas) NAME="Liptovský Mikuláš" ;;
+      bratislava) NAME="Bratislava" ;;
+      *) echo "Місто має бути: poprad | kosice | presov | mikulas | bratislava" >&2; exit 2 ;;
+    esac
+    KEY="BUDGET_$(printf '%s' "$CITY_KEY" | tr 'a-z' 'A-Z')"
+    CUR="$(sed -n "s/^$KEY=//p" "$SETTINGS" 2>/dev/null | tail -1)"
+    # Типова межа — cenado цього міста в src/cities.ts
+    BASE="$(sed -n "/key: '$CITY_KEY'/,/cenado=/s/.*cenado=\([0-9]*\).*/\1/p" "$DIR/src/cities.ts")"
+    if [ $# -le 2 ]; then
+      if [ -n "$CUR" ]; then echo "Бюджет · $NAME: до $CUR € ($SETTINGS)"
+      else echo "Бюджет · $NAME: до $BASE € (типовий, src/cities.ts)"
+      fi
+      exit 0
+    fi
+    VALUE="$3"
+    PROMPT="$NAME: бюджет до, € на місяць (ціле число від 100 до 10000).
+Порожнє поле — типовий ($BASE €)."
+    TEXT="$PROMPT"
+    SHOWN="${CUR:-$BASE}"
+    while :; do
+      if [ "$3" = ask ]; then
+        VALUE="$(ask_budget "$TEXT" "$SHOWN")" || { echo "Без змін"; exit 0; }
+        SHOWN="$VALUE"
+      fi
+      # «1 200 €» → 1200; пробіли (зокрема нерозривні) і знак євро прибираємо, решта має бути числом
+      VALUE="$(printf '%s' "$VALUE" | sed -e 's/€//g' -e $'s/\xc2\xa0//g' -e 's/[[:space:]]//g')"
+      if [ -z "$VALUE" ] || [ "$VALUE" = default ]; then VALUE=""; break; fi
+      if printf '%s' "$VALUE" | grep -Eq '^[1-9][0-9]{2,4}$' && [ "$VALUE" -le 10000 ]; then break; fi
+      [ "$3" = ask ] || { echo "Бюджет має бути цілим числом від 100 до 10000 (€) або default" >&2; exit 2; }
+      TEXT="⚠️ «$SHOWN» не підходить.
+$PROMPT"
+    done
+    save_setting "$KEY" "$VALUE"
+    echo "Бюджет · $NAME: до ${VALUE:-$BASE (типовий)} € — діє з наступного прогону"
+    ;;
   *)
-    sed -n '2,15p' "$0"; exit 1 ;;
+    sed -n '2,19p' "$0"; exit 1 ;;
 esac

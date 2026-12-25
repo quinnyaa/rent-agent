@@ -23,22 +23,25 @@ export function photoDir(dataDir: string, source: string, id: string) {
 export async function downloadPhotos(urls: string[], dir: string): Promise<string[]> {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  const files: string[] = [];
-  for (const [i, url] of urls.slice(0, MAX_PHOTOS).entries()) {
-    const name = `${String(i + 1).padStart(2, '0')}.jpg`;
-    try {
-      const jpeg = await sharp(await fetchBuffer(url), { limitInputPixels: MAX_INPUT_PIXELS })
-        .rotate()
-        .resize(MAX_SIDE, MAX_SIDE, { fit: 'inside', withoutEnlargement: true })
-        .jpeg({ quality: 82 })
-        .toBuffer();
-      writeFileSync(join(dir, name), jpeg);
-      files.push(name);
-    } catch (err) {
-      console.warn(`  фото ${url} пропущено: ${(err as Error).message}`);
-    }
-  }
-  return files;
+  // Усі URL стають у чергу http.ts одразу (завантажуються все одно по одному): так між ними не вклинюються сторінки
+  const files = await Promise.all(
+    urls.slice(0, MAX_PHOTOS).map(async (url, i) => {
+      const name = `${String(i + 1).padStart(2, '0')}.jpg`;
+      try {
+        const jpeg = await sharp(await fetchBuffer(url), { limitInputPixels: MAX_INPUT_PIXELS })
+          .rotate()
+          .resize(MAX_SIDE, MAX_SIDE, { fit: 'inside', withoutEnlargement: true })
+          .jpeg({ quality: 82 })
+          .toBuffer();
+        writeFileSync(join(dir, name), jpeg);
+        return name;
+      } catch (err) {
+        console.warn(`  фото ${url} пропущено: ${(err as Error).message}`);
+        return null;
+      }
+    }),
+  );
+  return files.filter((f): f is string => f !== null);
 }
 
 /** Фото для моделі: зменшене до 768 px, JPEG у base64. */

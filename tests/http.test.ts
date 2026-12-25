@@ -69,6 +69,32 @@ describe('запити', () => {
   });
 });
 
+describe('черга: фото попереду сторінок', () => {
+  it('фото обганяють сторінки, що ще чекають; усе строго по одному, паузи ті самі', async () => {
+    vi.useFakeTimers();
+    const starts: { url: string; at: number }[] = [];
+    let parallel = 0, max = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      starts.push({ url: url.split('/').at(-1)!, at: Date.now() });
+      max = Math.max(max, ++parallel);
+      await new Promise((r) => setTimeout(r, 100));
+      parallel--;
+      return new Response('x');
+    });
+    const page = (n: number) => fetchPage(`https://reality.bazos.sk/inzerat/${n}/p${n}`);
+    const photo = (n: number) => fetchBuffer(`https://www.bazos.sk/img/1/001/f${n}`);
+    // Перша сторінка вже завантажується, коли з'являються фото
+    const all = [page(1), page(2), page(3), photo(1), photo(2)];
+    await settle(Promise.all<unknown>(all));
+    expect(starts.map((s) => s.url)).toEqual(['p1', 'f1', 'f2', 'p2', 'p3']);
+    expect(max).toBe(1);
+    const gap = (i: number) => starts[i].at - starts[i - 1].at;
+    expect(gap(1)).toBeGreaterThanOrEqual(500);
+    expect(gap(3)).toBeGreaterThanOrEqual(2000); // перед сторінкою — повна пауза
+    expect(gap(4)).toBeGreaterThanOrEqual(2000);
+  });
+});
+
 describe('intSetting', () => {
   it('порожнє → типове, коректне → число', () => {
     expect(intSetting('X', undefined, 4, 1, 16)).toBe(4);

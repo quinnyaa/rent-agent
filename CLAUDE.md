@@ -28,9 +28,10 @@ DATA_DIR=/tmp/rent-test npm run once -- --dry-run --limit 0                 # б
 ## Структура
 
 ```
-src/run.ts              точка входу; клас Runner: collect → process → deliver, підсумок, топ-10, алерти, heartbeat
+src/run.ts              точка входу: аргументи, налаштування, lock, запис у runs (зокрема «перервано» при SIGINT/SIGTERM)
+src/runner.ts           клас Runner: resendUnsent → collect → process → deliver, підсумок, топ-12, алерти, heartbeat (налаштування — через RunnerOptions, тож тестується без мережі)
 src/sources/types.ts    SourceAdapter, ListingSummary (картка з пошуку), Listing (повне оголошення)
-src/sources/bazos.ts    bazos: парсинг пошуку/деталі (cheerio), isAlive через HEAD (видалене → 301 на пошук)
+src/sources/bazos.ts    bazos: парсинг пошуку/деталі (cheerio), isAlive через HEAD (видалене → 301 на /inzeraty/…, redirectTarget)
 src/sources/nehnutelnosti.ts  nehnutelnosti.sk: дані з вбудованого JSON (Next.js flight + JSON-LD), не з розмітки; isAlive через GET
 src/sources/index.ts    реєстр джерел (`sources`) і `sourcesFor(city)` — джерела, налаштовані для міста; нове джерело додавати сюди
 src/analyze/index.ts    analyzeText / analyzePhotos: підставляє criteria.md і дані в шаблони prompts/*.md
@@ -41,16 +42,18 @@ src/settings.ts         моделі й effort тексту/фото: data/setti
 src/env.ts              intSetting / envInt: цілі числа з env і аргументів у межах, сміття → типове значення з попередженням
 src/db.ts               SQLite: таблиці listings, runs, meta; статуси й переходи
 src/photos.ts           перші фото (до 15) → data/photos/<source>-<id>/01.jpg… (1024 px, для Telegram); encodeForModel → 768 px base64
-src/telegram.ts         TelegramNotifier / ConsoleNotifier, buildCaption (≤1024 симв.: блок фактів factLines + плюси/мінуси), pickPhotos, rankTop, formatTop
+src/telegram.ts         TelegramNotifier (одна черга, спільна пауза після 429) / ConsoleNotifier, buildCaption (≤1024 симв.: блок фактів factLines + плюси/мінуси), pickPhotos, rankTop, formatTop
 src/shortlist.ts        дописує підхожі в shortlist.md
 src/sync.ts             syncGone / syncLine: звірка (перевірка сторінок оголошень, яких немає в пошуку); syncDue — чи пора щодобовій автозвірці
-src/dedup.ts            дублікати між сайтами: textFingerprint / findTwin / twinOutcome (та сама ціна + той самий текст)
+src/feedback.ts         збір оцінок 👍/👎 (getUpdates → таблиця feedback, offset у meta), звіт; feedback-cli.ts — `npm run feedback` і --quiet для плагіна
+src/dedup.ts            дублікати між сайтами (findTwin) і повторні публікації на тому ж (findRepost): та сама ціна + той самий текст
 src/problems.ts         describeProblem: коротка причина помилки для підсумку Telegram; AUTH_HINT
 src/lock.ts             data/run.lock з PID; застарілий lock знімається автоматично
 src/backfill-extras.ts  доаналіз старих raw_text → extracted.dishwasher/floor_heating/washing_machine/balcony/parking (npm run backfill:extras), вердикти не чіпає
 prompts/system.md       короткий системний промпт замість стандартного Claude Code
 prompts/text.md         шаблон аналізу тексту ({{criteria}}, {{description}}, … )
 prompts/photos.md       шаблон аналізу фото (фото передаються в повідомленні перед цим текстом)
+prompts/taste.md        приклади з оцінок 👍/👎, вставляються в text.md ({{taste}}), лише коли оцінок багато
 prompts/extras.md       шаблон для backfill-extras
 criteria.md             вимоги користувача до квартири — читається на кожному запуску; особистий, у .gitignore
 criteria.example.md     приклад у репозиторії; береться, якщо criteria.md немає (`criteriaFile` в analyze/index.ts)
@@ -59,9 +62,10 @@ scripts/run.sh          обгортка прогону: PATH, RUN_TRIGGER (бе
 scripts/schedule.sh     керування launchd-агентом com.rentagent.poprad: interval 60|180|300|1440 (без позачергового прогону),
                         enable/disable/status/install/uninstall; run-now і sync — run.sh у фоні повз launchd (RUN_TRIGGER=manual);
                         model text|photo sonnet|opus|haiku і effort text|photo low…max|default — пишуть data/settings.env атомарно
+scripts/feedback.sh     забирає натискання 👍/👎; плагін запускає щохвилини у фоні (data/feedback.lock)
 scripts/claude-login.sh `claude auth login` для кнопки «Увійти в Claude…» у плагіні
 scripts/swiftbar/       плагін рядка меню; читає data/rent.db, data/run.lock, data/settings.env, data/schedule.loaded і логи;
-                        підменю «Місто», «Розклад», «Модель тексту», «Effort тексту», «Модель фото», «Effort фото»
+                        підменю «Місто», «Бюджет», «Розклад», «Модель тексту», «Effort тексту», «Модель фото», «Effort фото»
 .github/                CI (typecheck, тести, npm audit на push/PR) і Dependabot
 docs/source-bazos.md    опис розмітки bazos (селектори, URL, пагінація) — звіряти при поломці парсера
 docs/source-nehnutelnosti.md  опис nehnutelnosti.sk: robots.txt, формат вбудованих даних, categories, пагінація, фото, видалені
@@ -76,17 +80,21 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
 
 1. `collect`: пошук → нові оголошення в БД (`new`); у старих оновлюється `last_seen`; зміна `price_text` повертає в
    обробку (`status='new'`, `price_changed=1`). У чергу також ідуть `new`/`pending_analysis` з `attempts < 5`.
-   Перший запуск для джерела: лише перші `FIRST_RUN_LIMIT`, решта — `skipped_initial`.
-2. `fetchListing` → 404/410 або редирект на пошук (bazos.ts кидає `HttpError(410)`, якщо кінцева URL не `/inzerat/<id>/`)
+   Перший запуск для джерела: лише перші `FIRST_RUN_LIMIT`, решта — `skipped_initial` (`--backlog N` бере їх після черг
+   усіх джерел, лише ті, що є в пошуку, у межах `--limit`; типово 0 — витрачають ліміт підписки).
+   «немає фото» + на картці з'явилась мініатюра (`hasPhoto`) → у чергу ще раз, але лише один (`photo_retry`).
+2. `fetchListing` → 404/410 або редирект на пошук (bazos.ts кидає `HttpError(410)` лише для `reality.bazos.sk/inzeraty/…`; інший редирект — `RedirectError`, це не «видалене»)
    = оголошення **видаляється з БД** разом із фото (`removeListing`); інша помилка = `pending_analysis`.
-   Далі — перевірка на дублікат з іншого сайту (`Runner.duplicate`, див. інваріанти): дублікат далі не йде.
+   Якщо на сторінці немає ціни — лишається ціна з картки (інакше наступний пошук бачив би хибну зміну).
+   Далі — перевірка на дублікат з іншого сайту чи повторну публікацію (`Runner.duplicate`, див. інваріанти): дублікат далі не йде.
 3. Текст: модель з налаштувань (типово `sonnet`), **без роздумів**, effort з налаштувань (типово `max`). `verdict=no` → `rejected`.
 4. Без фото → `rejected` («немає фото»).
 5. Фото: моделі йдуть перші 15 фото оголошення (`MAX_PHOTOS = 15`, вибір користувача). Якщо ванної чи душа серед них
    немає — модель це зазначає, але бал не знижує; ціна й інші умови з тексту на оцінку фото не впливають (вимоги
    користувача, `prompts/photos.md`). Якщо список URL не змінився, на диску є всі фото й оцінка має поле `furnished` —
    береться попередня оцінка без виклику Claude. Модель для фото — з налаштувань (типово `haiku`). `score < PHOTO_SCORE_MIN` → `rejected`; без меблів (`isUnfurnished`) → `rejected` (`фото N/10: без меблів — …`).
-6. `matched` → `deliver` (Telegram + shortlist) → `notified`. Збій Telegram лишає `matched`, наступний запуск дошле.
+6. `matched` → `deliver` (Telegram + shortlist) → `notified`. Збій Telegram лишає `matched`, наступний запуск дошле
+   (`resendUnsent`: усі `matched` міста незалежно від `notified_at`; спершу `isAlive`, `false` → видалення; digest не досилає).
 
 Усі оголошення обробляються через `Promise.all` одночасно; темп задають черга в `http.ts` і семафор у `claude.ts`.
 
@@ -125,11 +133,49 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
 - **Причини відкладення** — `src/problems.ts` (`describeProblem`): кожна помилка сторінки/Claude/фото дає короткий рядок,
   `Runner.problems` їх групує, підсумок у Telegram показує «• причина: N»; ті самі рядки йдуть у `runs.error` (плагін).
   Нове місце, де оголошення лишається `pending_analysis`, має викликати `this.problem(...)`.
-- **Ввічливість до сайту:** жодних прямих `fetch` до сайтів повз `http.ts`; запити строго послідовні.
+- **Ввічливість до сайту:** жодних прямих `fetch` до сайтів повз `http.ts`; запити строго послідовні. Фото в черзі —
+  попереду сторінок, що чекають (інакше перша квартира приходить лише після всіх сторінок); паузи не скорочувати.
 - **Тільки сайти джерел:** `http.ts` ходить лише по HTTPS на домени з `ALLOWED_DOMAINS` (`bazos.sk`, `nehnutelnosti.sk`,
   фото-CDN `img.unitedclassifieds.sk` — конкретні хости, нічого ширшого; редиректи проходить вручну й
   перевіряє кожну адресу), відповідь обмежена за розміром; порушення — `BlockedError` без повтору. Нове джерело —
   додати домен туди. Числові env читати через `envInt` (`src/env.ts`), не `Number(process.env…)`: NaN мовчки вимикає ліміти.
+- **Telegram — одна черга, у фоні:** усі виклики `TelegramNotifier` ідуть по одному, 429 ставить на паузу всю чергу й не
+  рахується спробою (стеля очікування — 15 хв на повідомлення). `Runner` відправки не чекає (`background`), щоб паузи не
+  гальмували аналіз; `settle()` — перед підсумком і закриттям БД. Тому `markNotified` діє лише на `matched`: поки
+  повідомлення чекало, пошук міг повернути оголошення в `new` через нову ціну.
+- **Неповний пошук не мовчить:** зібрано < 90% заявленого або досягнуто MAX_PAGES → `warn` у `fetchSearch` (підсумок і
+  `runs.error`), знайдене обробляється.
+- **Зарезервовані** (`extracted.reserved`, визначає модель, не regex): на вердикт і оцінки не впливають; `🔒` у підписі й
+  топі, у топі — після всіх вільних. У старих записах поля немає.
+- **Повторна публікація** (той самий сайт, новий ID): `findRepost` — те саме місто, ціна й текст, **і** стара сторінка точно
+  зникла (`isAlive === false`). Жива чи невідомо, старих кілька з різною долею, стара `matched` (не надіслана) або
+  відхилена за фото → звичайний аналіз. Старий рядок після перенесення вердикту видаляється.
+- **Пам'ять про видалені** (`removed`, 60 днів): `Db.remove` зберігає відбиток, ціну й вердикт (`notified`/`rejected`;
+  ненадіслані `matched` — ні), `findRepost` бере їх нарівні з живими рядками, але без `isAlive`. Використаний запис
+  видаляється (`forgetRemoved`, `remember: false`) — інакше приховав би й іншу квартиру з тим самим текстом.
+- **Історія цін** (`price_history`): пишеться в `touch` з першої зміни; переходить до повторної публікації; у підписі й
+  топі — `priceTrail` (останні 4 ціни).
+- **Поріг** `NOTIFY_SCORE_MIN` (типово 7, оцінка тексту): слабші підхожі йдуть списком (`sendWeak`, перед підсумком), до
+  успішної відправки лишаються `matched`. Це спосіб доставки, не відсіювання.
+- **Фото ШІ** (`PhotoResult.ai_photos`: yes/maybe/no; у старих записах немає): рядок 🤖 у підписі, значок у топі й списку.
+  Не відмова і не штраф у коді; `score`/`furnished` модель рахує за справжніми фото. Гарне світло й ширококутник — не ознака.
+- **Бюджет «до» — свій для кожного міста** (вимога користувача): `BUDGET_<МІСТО>` у settings.env (`resolveBudget`, 100–10000),
+  пише плагін (вікно osascript) / `schedule.sh budget <місто> <сума|default|ask>`. Діє одразу в трьох місцях: пошук (`withBudget`
+  міняє `cenado`/`priceTo`; нижню межу, не меншу за бюджет, прибирає — інакше 0 оголошень і хибний алерт), `{{budget}}` у
+  `criteria.md` (не повертати туди число) і межа топу. Не задано: пошук — за cities.ts, критерії й топ — 800 (`DEFAULT_BUDGET`).
+  Типову суму плагін і schedule.sh беруть sed-ом із `cenado` у cities.ts — формат `key: '…'` / `cenado=N` не міняти.
+- **Межа топу** `TOP_PRICE_MAX` (env > бюджет міста > 800 €, вимога користувача): порівнюється показана в топі сума — з енергіями, якщо
+  відома (`withinPrice`); невідома ціна проходить. На вердикт і окремі повідомлення не впливає.
+- **Кнопки 👍/👎** — окрема відповідь на альбом (sendMediaGroup не має reply_markup); її збій не робить оголошення
+  ненадісланим. Telegram тримає натискання 24 год, тому їх забирає плагін щохвилини + прогін на початку й у кінці. Спершу
+  оцінка в БД, потім offset. Приймаються лише з TELEGRAM_CHAT_ID. У dry-run не опитувати (це той самий бот). Оцінки
+  нічого не фільтрують. Від 20 оцінених квартир (≥ 5 кожного виду) останні 8+8 ідуть у промпт тексту (`tasteExamples` →
+  `prompts/taste.md`): ±1 бал, вердикт — ніколи; заголовків продавця там немає (недовірені дані). Тоді ж підсумок нагадує
+  уточнити `criteria.md` — правити його лише за згодою користувача.
+- **Версія моделі:** справжній ID з `modelUsage` — у лозі й підсумку («фактично: …»). `SONNET_MODEL_ID` у settings.env
+  (типово не задано) → `ANTHROPIC_DEFAULT_SONNET_MODEL` дочірнього `claude`. `run.sh` бере `~/.local/bin/claude` першим.
+- **Прогони без `finished_at`:** SIGINT/SIGTERM записує «перервано (…)»; старі завислі `markInterrupted` закриває на старті —
+  лише під lock і до `startRun`.
 - **Дублікати між сайтами — лише безсумнівні** (вимога користувача: «не впевнений — краще надіслати»). `findTwin`:
   інше джерело, те саме місто, та сама ціна (не null) і однаковий `textFingerprint` (літери й цифри тексту без
   контактів і блоку «Parametre:», не коротший за 200 символів), і двійник уже має вердикт. Двійник підійшов →
@@ -150,6 +196,7 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
   `type: result`), `--tools ''`, `--strict-mcp-config`, `--no-session-persistence`, `--permission-mode dontAsk`,
   власний `--system-prompt`. Фото (768 px, base64) ідуть у тому ж повідомленні перед текстом — один хід, без Read
   (з Read було ~17 ходів і в 1.5× дорожче).
+- Фото теж `thinking: false` (рішення користувача 2026-12-23): на 10 квартирах haiku з роздумами й без дав різницю ≤ 1 бал.
 - Текст — `thinking: false` (env `MAX_THINKING_TOKENS=0`): без роздумів утричі дешевше. Замість роздумів модель
   заповнює `must_have` перед вердиктом; `enforceMustHave` ставить `no`, якщо там є `met: false`.
 - `--setting-sources ''` обов'язковий: без нього дочірній `claude` підтягує цей CLAUDE.md (+~3k токенів на кожен виклик).
@@ -169,12 +216,12 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
 - `criteria.md` і `prompts/*.md` читаються на кожному виклику — правки діють без перезапуску. Плейсхолдери `{{name}}`
   мають збігатися з ключами у `fillTemplate` в `analyze/index.ts`.
 - Схема БД створюється через `CREATE TABLE IF NOT EXISTS` — міграцій немає. Нову колонку в існуючу БД треба
-  додавати явно (`ALTER TABLE`), інакше на реальній `data/rent.db` вона не з'явиться.
+  додавати явно (`ALTER TABLE`, `addColumn` у db.ts), інакше на реальній `data/rent.db` вона не з'явиться.
 - Алерти мають cooldown 6 год на тип (ключ `alert:<key>` у `meta`); heartbeat — раз на добу (`meta.heartbeat`).
   У dry-run ці мітки не записуються.
 - Підпис Telegram ≤ 1024 символів (тест).
 - Підпис = блок фактів (`factLines`: опалення, підлогове опалення, посудомийка, пральна, меблі, кондиціонер, балкон, поверх, паркування —
-  завжди, «не вказано» якщо невідомо; тварини/заїзд/хто здає — лише якщо відомі; другий рядок «🗓 На сайті з …» —
+  застава, заїзд і термін — завжди, «не вказано» якщо невідомо; тварини/хто здає/історія ціни — лише якщо відомі; другий рядок «🗓 На сайті з …» —
   `posted_date`, якщо є) + плюси/мінуси. При перевищенні ліміту
   скорочуються опис і плюси/мінуси, факти — ніколи. `dishwasher`/`floor_heating`/`washing_machine`/`balcony`/`parking` у старих записах відсутні.
 - `PhotoResult.seen` (`dishwasher`/`washing_machine`/`air_conditioning`/`balcony`: `true` або `null`, у старих записах немає) —
@@ -182,10 +229,10 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
   Якщо текст каже так/ні — вірити тексту.
 - `extracted.dishwasher` і `extracted.floor_heating` не впливають на вердикт/оцінку, але в топі кожне дає +2
   (`DISHWASHER_BONUS`, `FLOOR_HEATING_BONUS`, `topScore` у `telegram.ts`).
-- Топ — **окремий для кожного сайту** (вимога користувача): `Runner.topMessages` дає по одному топ-10 на джерело
-  (заголовок «Топ-N зараз · bazos»); підсумок + топ першого джерела йдуть одним повідомленням, топ кожного
-  наступного — окремим (ліміт 4096 символів), легенда лише в першому. Мовчазний дублікат (`notified`) потрапляє в топ
-  свого сайту, тож та сама квартира може бути в обох топах.
+- Топ — **один спільний з усіх сайтів, до 12 квартир** (`TOP_N`, вимога користувача): `Runner.topMessage` ранжує всіх разом
+  (`rankTop`), назва сайту — у рядку квартири. Мовчазний дублікат (`дублікат <source>:<id>`) окремого місця не займає, як і
+  схожа квартира з іншого сайту (`looksSameFlat`: ті самі ціна, кімнати, площа й вулиця; лише в топі, рішення користувача); якщо
+  сторінка однієї з двох зникла — лишається інша. Підсумок + топ — одне повідомлення; понад 4096 символів — топ окремо (`splitMessage`).
 - Топ (`formatTop`) надсилається з `parse_mode: HTML` — увесь текст повідомлення через `escapeHtml`. NEW (жирним) на початку рядка —
   лише при першій появі в топі: `meta.top:seen` — усі, хто колись був у надісланому топі (до 2000 ключів; старий
   `meta.top:last` читається як стартовий список), у dry-run не записується.
@@ -204,8 +251,8 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
 - **Фільтр пошуку / нове місто** — `bazosQuery` у `src/cities.ts` (канонічна форма без `rubriky`/`Submit`/`crp`/`kitx`,
   інакше ламаються сторінки 2+) і, за бажання, `nehnutelnostiPath` (шлях із query з адресного рядка, без `page=` і `order=`;
   фільтр користувача — категорії, ціни — не «чистити»); вибір — `--city <key>` > env `CITY` > `CITY` у `data/settings.env` (плагін, `schedule.sh city`) > poprad (`resolveCityKey`);
-  у плагіні — лише міста з `CITY_KEYS` (poprad, kosice), запити плагіна до БД ідуть по обраному місту. Назва міста є в
-  кожному повідомленні Telegram (підпис `📍`, підсумок, топ, heartbeat, алерти). `--digest` — без поштучних повідомлень, лише підсумок з топ-10.
+  у плагіні — лише міста з `CITY_KEYS` (poprad, kosice, presov), запити плагіна до БД ідуть по обраному місту. Назва міста є в
+  кожному повідомленні Telegram (підпис `📍`, підсумок, топ, heartbeat, алерти). `--digest` — без поштучних повідомлень, лише підсумок з топ-12.
   `--recheck id1,id2` — примусово прогнати заново оголошення з БД (без кешу фото), навіть якщо їх немає в пошуку.
   `--sync` — звірка з сайтом (вручну: `npm run sync`, `schedule.sh sync`, кнопка плагіна): після звичайного прогону
   кожен запис міста з `last_seen` < початку прогону перевіряється через `isAlive`; `false` → `removeListing`,

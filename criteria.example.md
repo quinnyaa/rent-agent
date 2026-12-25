@@ -2,7 +2,7 @@
 
 <!-- Example. Copy to criteria.md (gitignored) and edit: `cp criteria.example.md criteria.md`.
      Keep it in English (fewer tokens). {{city}} is replaced with the city name from src/cities.ts.
-     Keep the price cap in sync with `cenado` in src/cities.ts. -->
+     {{budget}} is the city's budget set in the menu-bar plugin (800 if not set) — keep the placeholder. -->
 
 ## Must have
 - {{city}} or within ~5 km; long-term rental (not daily/short-term)
@@ -13,7 +13,7 @@
   If it's unclear whether the kitchen is separate — that's `maybe`, not `no`.
 - Floor area at least 40 m² — but only if the area is stated. Stated area under 40 m² → `no`.
   Area not mentioned → this requirement doesn't apply (don't guess it from the photos or the room count).
-- Rent up to €750 (with or without utilities — doesn't matter)
+- Rent up to €{{budget}} (with or without utilities — doesn't matter)
 - Not unfurnished. Unfurnished = the listing says so ("nezariadený", "bez nábytku", "bez zariadenia"), or offers only
   a kitchen unit / appliances / built-in wardrobes. Partly furnished ("čiastočne zariadený") is fine,
   unless the photos show that all the rooms (kitchen aside) are empty.

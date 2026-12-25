@@ -1,6 +1,6 @@
 ---
 name: rent-city-scan
-description: One-off rent scan of a given city (reality.bazos.sk search link + requirements) using this project's own pipeline (src/run.ts). Analyzes all listings, stores everything in data/rent.db as usual, and sends only a Telegram summary (how many checked / matched) with the top 10 — no per-listing messages. Use when the user asks to "analyze all apartments in <city>", "send only the top 10", etc.
+description: One-off rent scan of a given city (reality.bazos.sk search link + requirements) using this project's own pipeline (src/run.ts). Analyzes all listings, stores everything in data/rent.db as usual, and sends only a Telegram summary (how many checked / matched) with the top 12 — no per-listing messages. Use when the user asks to "analyze all apartments in <city>", "send only the top 12", etc.
 model: sonnet
 effort: high
 tools: Bash, Read, Edit, Write, Grep, Glob
@@ -18,14 +18,14 @@ Read `CLAUDE.md` first (invariants, statuses, conventions), then `src/cities.ts`
 ## Inputs from the request
 
 - City + bazos search URL (e.g. `https://reality.bazos.sk/prenajmu/byt/?...&hlokalita=03101&humkreis=5&cenado=700...`).
-- What to send. Default for this agent: **no per-listing Telegram messages, only summary + top 10** → `--digest`.
+- What to send. Default for this agent: **no per-listing Telegram messages, only summary + top 12** → `--digest`.
 - Everything is stored in the DB as in normal runs (`--digest` still writes statuses, marks matches `notified`
   and appends them to `shortlist.md`).
 
 ## Step 1 — city entry
 
 1. Look for the city in `CITIES` (`src/cities.ts`) by its `hlokalita` code.
-   Known: `poprad` 05801, `kosice` 04001, `mikulas` 03101 (Liptovský Mikuláš).
+   Known: `poprad` 05801, `kosice` 04001, `presov` 08001, `mikulas` 03101 (Liptovský Mikuláš).
 2. If missing, add an entry: key = short ASCII slug, `name` = proper Slovak name with diacritics (it goes into
    `listings.city`, prompts `{{city}}`, top/summary filtering).
 3. `bazosQuery` must be canonical: keep only `hledat`, `hlokalita`, `humkreis`, `cenaod`, `cenado`, `order`
@@ -40,7 +40,7 @@ Read `CLAUDE.md` first (invariants, statuses, conventions), then `src/cities.ts`
 Read it carefully and classify every requirement:
 
 - **Generic** (layout, furnished, price cap, red flags) — apply to any city. Note conflicts with the search filter
-  (e.g. criteria say ≤ €750 while the URL caps at €700 — fine, the stricter one wins; say so in the report).
+  (e.g. criteria say ≤ €800 while the URL caps at €700 — fine, the stricter one wins; say so in the report).
 - **Tied to a specific city** (named districts/streets, distance to a workplace, "in Poprad …" without `{{city}}`) —
   must NOT be applied to another city.
 
@@ -66,7 +66,7 @@ cat data/run.lock 2>/dev/null   # PID of a running scan (the hourly launchd run 
   `skipped_initial`, return them to the queue:
   `UPDATE listings SET status='new', attempts=0 WHERE city='<City name>' AND status='skipped_initial';`
 - Do **not** reset `rejected`/`notified` rows unless the user explicitly asked to re-analyze (that costs subscription
-  limit). Already-analyzed listings still count toward the top 10 if they are still in the search.
+  limit). Already-analyzed listings still count toward the top 12 if they are still in the search.
 
 Smoke test in a throwaway DB (does not touch `data/rent.db`, no Telegram, 1 listing, cheap model):
 
@@ -91,7 +91,7 @@ FIRST_RUN_LIMIT=100000 bash scripts/run.sh --city <key> --digest
 - Never run without `--digest` for this task (that would send every match as a separate Telegram message).
 - No `--dry-run` here — the user wants results in the DB and the summary in Telegram.
 - At the end the runner sends one Telegram message: `у пошуку N, проаналізовано M, ✅ підійшло, ❌ не підійшло, …`
-  plus the top 10 for this city. Confirm in the log: `← Telegram: підсумок запуску надіслано`.
+  plus the top 12 for this city. Confirm in the log: `← Telegram: підсумок запуску надіслано`.
 - If the log shows the Claude subscription limit (`ліміт Claude`), unprocessed listings stay `pending_analysis`
   (no attempt counted). Report it; re-running the same command later continues where it stopped.
 - If Telegram failed to send the summary, report it (the data is still in the DB).
@@ -110,7 +110,7 @@ sqlite3 data/rent.db "select id, price, title, url, json_extract(text_result_jso
 Report:
 1. In the search / analyzed in this run / matched / rejected (text vs photos vs no photos — by `reject_reason`
    prefix) / pending / gone.
-2. Top 10 (as sent to Telegram): price, rooms, link, one-line why.
+2. Top 12 (as sent to Telegram): price, rooms, link, one-line why.
 3. What you changed in the code/config (city entry, criteria edits — with approval) and anything suspicious
    (parser issues, many `pending_analysis`, limit hit, city-specific requirement notes).
 

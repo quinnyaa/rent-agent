@@ -1,8 +1,8 @@
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { beforeAll, describe, expect, it } from 'vitest';
-import { describeChoice, pickModel, readSettingsFile, resolveCityKey, resolveEfforts, resolveModels, settingsFile } from '../src/settings.ts';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { describeChoice, pickModel, readSettingsFile, resolveCityKey, resolveEfforts, resolveModels, resolveSonnetId, settingsFile } from '../src/settings.ts';
 import type { TextResult } from '../src/analyze/schemas.ts';
 import type { Listing } from '../src/sources/types.ts';
 
@@ -133,5 +133,17 @@ describe('resolveCityKey', () => {
     warns.length = 0;
     expect(resolveCityKey({ env: {}, file: { CITY: 'wien' } }, warn)).toBe('poprad');
     expect(warns.join()).toContain('wien');
+  });
+});
+
+describe('SONNET_MODEL_ID', () => {
+  it('не задано → undefined; ID → як є; сміття → попередження й undefined', () => {
+    const warn = vi.fn();
+    expect(resolveSonnetId({}, warn)).toBeUndefined();
+    expect(resolveSonnetId({ SONNET_MODEL_ID: '' }, warn)).toBeUndefined();
+    expect(resolveSonnetId({ SONNET_MODEL_ID: 'claude-sonnet-5-6' }, warn)).toBe('claude-sonnet-5-6');
+    expect(warn).not.toHaveBeenCalled();
+    expect(resolveSonnetId({ SONNET_MODEL_ID: '5.6' }, warn)).toBeUndefined();
+    expect(warn).toHaveBeenCalledOnce();
   });
 });

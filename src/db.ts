@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DEFAULT_CITY } from './cities.ts';
+import { MIN_FINGERPRINT, textFingerprint, type KnownListing } from './dedup.ts';
 import type { Listing, ListingSummary } from './sources/types.ts';
 
 /**
@@ -40,7 +41,35 @@ export interface ListingRow {
   text_result_json: string | null;
   photo_result_json: string | null;
   notified_at: string | null;
+  /** 1 — «немає фото» вже раз перевіряли знову, бо в пошуку з'явилась мініатюра. */
+  photo_retry: number;
 }
+
+export interface PricePoint {
+  price: number;
+  at: string;
+}
+
+/** Оцінка з кнопок 👍/👎 зі знімком оголошення: саме оголошення з БД згодом зникає. */
+export interface VoteRow {
+  source: string;
+  id: string;
+  user_id: number;
+  vote: 1 | -1;
+  at: string;
+  city: string;
+  title: string;
+  url: string;
+  price: number | null;
+  text_score: number | null;
+  photo_score: number | null;
+  summary: string | null;
+  /** JSON з extracted (поверх, парковка, район…) — без цього після видалення оголошення не видно, що саме оцінили. */
+  facts: string | null;
+}
+
+/** Скільки пам'ятати видалені оголошення: та сама квартира, здана знову через кілька місяців, — уже новина. */
+export const REMOVED_KEEP_DAYS = 60;
 
 const now = () => new Date().toISOString();
 
@@ -51,6 +80,8 @@ export class Db {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec(`
+      -- Крім прогону, у БД пише збирач оцінок (feedback-cli.ts): чекати, а не падати з «database is locked»
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS listings (
         source TEXT NOT NULL,
@@ -75,6 +106,7 @@ export class Db {
         photo_result_json TEXT,
         notified_at TEXT,
         city TEXT NOT NULL DEFAULT 'Poprad',
+        photo_retry INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (source, id)
       );
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -88,15 +120,58 @@ export class Db {
         error TEXT,
         city TEXT NOT NULL DEFAULT 'Poprad'
       );
+      CREATE TABLE IF NOT EXISTS price_history (
+        n INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL,
+        id TEXT NOT NULL,
+        price REAL NOT NULL,
+        at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS price_history_listing ON price_history (source, id);
+      -- Видалені з сайту оголошення з вердиктом: щоб упізнати повторну публікацію (findRepost)
+      CREATE TABLE IF NOT EXISTS removed (
+        source TEXT NOT NULL,
+        id TEXT NOT NULL,
+        city TEXT NOT NULL,
+        price REAL NOT NULL,
+        fingerprint TEXT NOT NULL,
+        status TEXT NOT NULL,
+        reject_reason TEXT,
+        text_result_json TEXT,
+        photo_result_json TEXT,
+        removed_at TEXT NOT NULL,
+        PRIMARY KEY (source, id)
+      );
+      CREATE TABLE IF NOT EXISTS feedback (
+        source TEXT NOT NULL,
+        id TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        vote INTEGER NOT NULL,
+        at TEXT NOT NULL,
+        city TEXT NOT NULL,
+        title TEXT NOT NULL,
+        url TEXT NOT NULL,
+        price REAL,
+        text_score REAL,
+        photo_score REAL,
+        summary TEXT,
+        facts TEXT,
+        PRIMARY KEY (source, id, user_id)
+      );
     `);
     // Міграція: колонка city з'явилась пізніше — старі записи (усі з Попраду) отримують default
     // (SwiftBar і heartbeat рахують запуски лише свого міста — тому city є і в runs)
-    for (const table of ['listings', 'runs']) {
-      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
-      if (!cols.some((c) => c.name === 'city')) {
-        this.db.exec(`ALTER TABLE ${table} ADD COLUMN city TEXT NOT NULL DEFAULT '${DEFAULT_CITY.name}'`);
-      }
-    }
+    for (const table of ['listings', 'runs']) this.addColumn(table, 'city', `TEXT NOT NULL DEFAULT '${DEFAULT_CITY.name}'`);
+    this.addColumn('listings', 'photo_retry', 'INTEGER NOT NULL DEFAULT 0');
+    if (this.addColumn('feedback', 'facts', 'TEXT')) this.fillVoteFacts();
+  }
+
+  /** true — колонку щойно додано. */
+  private addColumn(table: string, column: string, definition: string): boolean {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (cols.some((c) => c.name === column)) return false;
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    return true;
   }
 
   /** Чи ще не було жодного оголошення з цього джерела (у цьому місті, якщо задано). */
@@ -127,6 +202,9 @@ export class Db {
   touch(s: ListingSummary, row: ListingRow): { priceChanged: boolean } {
     const priceChanged = row.price_text !== s.priceText;
     if (priceChanged) {
+      // Історія починається з першої побаченої зміни: стара ціна діяла від first_seen
+      if (this.priceHistory(s.source, s.id).length === 0) this.recordPrice(s.source, s.id, row.price, row.first_seen);
+      this.recordPrice(s.source, s.id, s.price, now());
       this.db
         .prepare(
           `UPDATE listings SET last_seen = ?, title = ?, posted_date = ?, price_prev = price, price = ?, price_text = ?,
@@ -140,6 +218,13 @@ export class Db {
         .run(now(), s.title, s.date, s.source, s.id);
     }
     return { priceChanged };
+  }
+
+  /** «Немає фото» → знову в обробку, один раз за життя оголошення: якщо фото на сторінці так і немає, вдруге не беремо. */
+  requeueForPhotos(source: string, id: string) {
+    this.db
+      .prepare(`UPDATE listings SET status = 'new', attempts = 0, error = NULL, photo_retry = 1 WHERE source = ? AND id = ?`)
+      .run(source, id);
   }
 
   saveDetails(l: Listing) {
@@ -184,10 +269,33 @@ export class Db {
   }
 
   /**
-   * Дублікат підхожого оголошення з іншого сайту: бере оцінки двійника і стає `notified` без окремого повідомлення.
+   * Старі оголошення того самого сайту, міста й ціни з вердиктом — чи не повторна це публікація (findRepost): ті, що ще в
+   * БД, і вже видалені (`removed: true`; серед них може бути й те саме оголошення, якщо воно повернулось під своїм ID).
+   */
+  repostCandidates(source: string, id: string, city: string, price: number): KnownListing[] {
+    const removed = this.db
+      .prepare(
+        `SELECT r.*, '' AS url FROM removed r WHERE source = ? AND city = ? AND price = ?
+           AND NOT EXISTS (SELECT 1 FROM listings l WHERE l.source = r.source AND l.id = r.id AND l.id != ?) ORDER BY removed_at`,
+      )
+      .all(source, city, price, id) as unknown as KnownListing[];
+    return [...removed.map((r) => ({ ...r, removed: true })), ...this.liveCandidates(source, id, city, price)];
+  }
+
+  private liveCandidates(source: string, id: string, city: string, price: number): ListingRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM listings WHERE source = ? AND id != ? AND city = ? AND price = ? AND raw_text IS NOT NULL
+           AND status IN ('matched', 'notified', 'rejected') ORDER BY first_seen`,
+      )
+      .all(source, id, city, price) as unknown as ListingRow[];
+  }
+
+  /**
+   * Дублікат підхожого оголошення (з іншого сайту або зниклого старого з цього ж): бере оцінки двійника і стає `notified` без окремого повідомлення.
    * reject_reason = примітка «дублікат <source>:<id>» (не причина відмови — лише слід, звідки оцінки).
    */
-  markDuplicateMatch(source: string, id: string, twin: ListingRow, note: string) {
+  markDuplicateMatch(source: string, id: string, twin: Pick<ListingRow, 'text_result_json' | 'photo_result_json'>, note: string) {
     this.db
       .prepare(
         `UPDATE listings SET status = 'notified', notified_at = ?, price_changed = 0, error = NULL, reject_reason = ?,
@@ -197,21 +305,127 @@ export class Db {
       .run(now(), note, twin.text_result_json, twin.photo_result_json, source, id);
   }
 
-  /** Видаляє оголошення з БД (сторінка більше не відкривається). Фото на диску прибирає викликач. */
-  remove(source: string, id: string) {
-    this.db.prepare(`DELETE FROM listings WHERE source = ? AND id = ?`).run(source, id);
+  private recordPrice(source: string, id: string, price: number | null, at: string) {
+    if (price === null || this.priceHistory(source, id).at(-1)?.price === price) return;
+    this.db.prepare('INSERT INTO price_history (source, id, price, at) VALUES (?, ?, ?, ?)').run(source, id, price, at);
   }
 
-  markNotified(source: string, id: string) {
+  /** Ціни від найстарішої; порожньо, якщо ціна не змінювалась (або змінилась ще до появи історії). */
+  priceHistory(source: string, id: string): PricePoint[] {
+    return this.db.prepare('SELECT price, at FROM price_history WHERE source = ? AND id = ? ORDER BY n').all(source, id) as unknown as PricePoint[];
+  }
+
+  /**
+   * Видаляє оголошення з БД (сторінка більше не відкривається) і запам'ятовує його текст, ціну й вердикт у `removed`.
+   * Підійшло, але не надіслане (`matched`) не запам'ятовуємо: інакше про повторну публікацію ніхто не дізнався б.
+   * `remember: false` — запис замінено новою публікацією. Фото на диску прибирає викликач.
+   */
+  remove(source: string, id: string, { remember = true } = {}) {
+    this.transaction(() => {
+      const row = this.get(source, id);
+      if (!row) return;
+      this.db.prepare('DELETE FROM listings WHERE source = ? AND id = ?').run(source, id);
+      this.db.prepare('DELETE FROM removed WHERE source = ? AND id = ?').run(source, id);
+      const fingerprint = textFingerprint(row.raw_text ?? '');
+      const known = (row.status === 'notified' || row.status === 'rejected') && row.price !== null && fingerprint.length >= MIN_FINGERPRINT;
+      if (remember && known) {
+        this.db
+          .prepare(
+            `INSERT INTO removed (source, id, city, price, fingerprint, status, reject_reason, text_result_json, photo_result_json, removed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(source, id, row.city, row.price, fingerprint, row.status, row.reject_reason, row.text_result_json, row.photo_result_json, now());
+      } else {
+        this.db.prepare('DELETE FROM price_history WHERE source = ? AND id = ?').run(source, id);
+      }
+    });
+  }
+
+  /** Запис із `removed` використано новою публікацією: удруге він нічого не має приховувати. */
+  forgetRemoved(source: string, id: string) {
+    this.db.prepare('DELETE FROM removed WHERE source = ? AND id = ?').run(source, id);
+  }
+
+  /** Забуває видалені понад REMOVED_KEEP_DAYS тому разом з історією цін; повертає їх кількість. */
+  forgetOldRemoved(at: Date = new Date()): number {
+    const before = new Date(at.getTime() - REMOVED_KEEP_DAYS * 86_400_000).toISOString();
+    return this.transaction(() => {
+      const n = Number(this.db.prepare('DELETE FROM removed WHERE removed_at < ?').run(before).changes);
+      this.db.exec(`DELETE FROM price_history WHERE NOT EXISTS (SELECT 1 FROM listings l WHERE l.source = price_history.source AND l.id = price_history.id)
+        AND NOT EXISTS (SELECT 1 FROM removed r WHERE r.source = price_history.source AND r.id = price_history.id)`);
+      return n;
+    });
+  }
+
+  /** Повторна публікація продовжує історію цін старої. */
+  movePriceHistory(source: string, from: string, to: string) {
+    this.db.prepare('UPDATE price_history SET id = ? WHERE source = ? AND id = ?').run(to, source, from);
+  }
+
+  private transaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /** Остання оцінка людини перекриває попередню. */
+  saveVote(source: string, id: string, userId: number, vote: 1 | -1) {
+    const row = this.get(source, id);
+    const score = (json: string | null | undefined) => (json ? ((JSON.parse(json) as { score?: number } | null)?.score ?? null) : null);
+    const summary = row?.text_result_json ? ((JSON.parse(row.text_result_json) as { summary_uk?: string }).summary_uk ?? null) : null;
     this.db
-      .prepare(`UPDATE listings SET status = 'notified', notified_at = ?, price_changed = 0 WHERE source = ? AND id = ?`)
-      .run(now(), source, id);
+      .prepare(
+        `INSERT INTO feedback (source, id, user_id, vote, at, city, title, url, price, text_score, photo_score, summary)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (source, id, user_id) DO UPDATE SET vote = excluded.vote, at = excluded.at`,
+      )
+      .run(source, id, userId, vote, now(), row?.city ?? '', row?.title ?? id, row?.url ?? '', row?.price ?? null,
+        score(row?.text_result_json), score(row?.photo_result_json), summary);
+    this.fillVoteFacts();
   }
 
-  /** Підхожі, але ще не надіслані (після dry-run або збою Telegram) — лише з указаного міста. */
+  /** Дописує факти до оцінок, поки оголошення ще в БД. */
+  private fillVoteFacts() {
+    this.db.exec(`UPDATE feedback SET facts = (SELECT json_extract(l.text_result_json, '$.extracted') FROM listings l
+      WHERE l.source = feedback.source AND l.id = feedback.id) WHERE facts IS NULL`);
+  }
+
+  votes(): VoteRow[] {
+    return this.db.prepare('SELECT * FROM feedback ORDER BY at').all() as unknown as VoteRow[];
+  }
+
+  voteCounts(source: string, id: string): { up: number; down: number } {
+    return {
+      ...(this.db.prepare('SELECT coalesce(sum(vote = 1), 0) AS up, coalesce(sum(vote = -1), 0) AS down FROM feedback WHERE source = ? AND id = ?')
+        .get(source, id) as { up: number; down: number }),
+    };
+  }
+
+  /**
+   * Лише для matched: відправка йде у фоні, і поки повідомлення чекало в черзі Telegram, пошук міг побачити нову ціну
+   * й повернути оголошення в обробку (`new`) — такий статус не затираємо. `priceText` — ціна в надісланому повідомленні:
+   * якщо в БД уже інша, оголошення встигли переоцінити, і про нову ціну ще треба повідомити.
+   */
+  markNotified(source: string, id: string, priceText?: string) {
+    this.db
+      .prepare(`UPDATE listings SET status = 'notified', notified_at = ?, price_changed = 0 WHERE source = ? AND id = ? AND status = 'matched'
+           AND price_text = coalesce(?, price_text)`)
+      .run(now(), source, id, priceText ?? null);
+  }
+
+  /**
+   * Підхожі, але ще не надіслані (після dry-run або збою Telegram) — лише з указаного міста. Рішує лише статус:
+   * notified_at може лишитись від попереднього надсилання (ціна змінилась → знову matched → Telegram не прийняв).
+   */
   unsentMatches(city: string = DEFAULT_CITY.name): ListingRow[] {
     return this.db
-      .prepare(`SELECT * FROM listings WHERE status = 'matched' AND notified_at IS NULL AND city = ? ORDER BY first_seen`)
+      .prepare(`SELECT * FROM listings WHERE status = 'matched' AND city = ? ORDER BY first_seen`)
       .all(city) as unknown as ListingRow[];
   }
 
@@ -240,6 +454,11 @@ export class Db {
     return row.n;
   }
 
+  /** Скільки оголошень міста досі відкладені першим запуском (skipped_initial). */
+  skippedInitialCount(city: string): number {
+    return (this.db.prepare(`SELECT count(*) AS n FROM listings WHERE city = ? AND status = 'skipped_initial'`).get(city) as { n: number }).n;
+  }
+
   /** Оголошення міста, яких не було в пошуку з моменту `sinceIso` (для звірки --sync). */
   notSeenSince(sinceIso: string, city: string = DEFAULT_CITY.name): ListingRow[] {
     return this.db
@@ -263,6 +482,16 @@ export class Db {
     this.db
       .prepare('UPDATE runs SET finished_at = ?, seen = ?, new_count = ?, matched = ?, error = ? WHERE id = ?')
       .run(now(), stats.seen, stats.newCount, stats.matched, stats.error ?? null, runId);
+  }
+
+  /**
+   * Прогони без finished_at від попередніх процесів (убито, Mac вимкнувся) — «перервано». Викликати, лише тримаючи lock
+   * і до startRun: тоді жоден із них уже не працює. Коли саме обірвався, невідомо, тож finished_at = started_at.
+   */
+  markInterrupted(): number {
+    return Number(
+      this.db.prepare(`UPDATE runs SET finished_at = started_at, error = coalesce(error || '; ', '') || 'перервано' WHERE finished_at IS NULL`).run().changes,
+    );
   }
 
   /** Статистика запусків міста після вказаного моменту — для heartbeat. */

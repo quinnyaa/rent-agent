@@ -11,6 +11,7 @@
   "scripts": {
     "once": "node --disable-warning=ExperimentalWarning --import tsx src/run.ts",
     "sync": "node --disable-warning=ExperimentalWarning --import tsx src/run.ts --sync",
+    "feedback": "node --disable-warning=ExperimentalWarning --import tsx src/feedback-cli.ts",
     "backfill:extras": "node --disable-warning=ExperimentalWarning --import tsx src/backfill-extras.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
@@ -23,7 +24,8 @@
     "schedule:sync": "bash scripts/schedule.sh sync",
     "schedule:interval": "bash scripts/schedule.sh interval",
     "schedule:model": "bash scripts/schedule.sh model",
-    "schedule:effort": "bash scripts/schedule.sh effort"
+    "schedule:effort": "bash scripts/schedule.sh effort",
+    "schedule:budget": "bash scripts/schedule.sh budget"
   },
   "dependencies": {
     "cheerio": "^1.2.0",

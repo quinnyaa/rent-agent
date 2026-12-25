@@ -46,7 +46,7 @@ flight, див. нижче), розмітку й скрипти прибрано
 ## Сторінка пошуку
 
 ```
-https://www.nehnutelnosti.sk/vysledky/poprad/prenajom?categories=11&categories=12&categories=300001&categories=16&categories=17&categories=18&categories=200000&priceTo=750&priceFrom=300
+https://www.nehnutelnosti.sk/vysledky/poprad/prenajom?categories=11&categories=12&categories=300001&categories=16&categories=17&categories=18&categories=200000&priceTo=800&priceFrom=300
 ```
 
 Шлях: `/vysledky/<місто>/<транзакція>`; фільтр — `nehnutelnostiPath` у `src/cities.ts` (як в адресному рядку).

@@ -120,7 +120,7 @@ describe('nehnutelnosti: сторінка пошуку', () => {
     expect(searchPageUrl(1, PATH)).toBe(`https://www.nehnutelnosti.sk${PATH}`);
     expect(searchPageUrl(4, PATH)).toBe(`https://www.nehnutelnosti.sk${PATH}&page=4`);
     expect(searchPageUrl(2, '/vysledky/poprad/prenajom')).toBe('https://www.nehnutelnosti.sk/vysledky/poprad/prenajom?page=2');
-    expect(PATH).toContain('categories=11&categories=12&categories=300001&categories=16&categories=17&categories=18&categories=200000&priceTo=750&priceFrom=300');
+    expect(PATH).toContain('categories=11&categories=12&categories=300001&categories=16&categories=17&categories=18&categories=200000&priceTo=800&priceFrom=300');
     expect(PATH).not.toContain('order='); // заборонено robots.txt
   });
 });

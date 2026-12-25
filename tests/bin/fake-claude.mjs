@@ -32,6 +32,7 @@ if (process.env.FAKE_CLAUDE_REPLY === 'text') {
 const result = {
   args,
   hasKey: !!process.env.ANTHROPIC_API_KEY,
+  sonnetId: process.env.ANTHROPIC_DEFAULT_SONNET_MODEL ?? null,
   thinking: process.env.MAX_THINKING_TOKENS ?? null,
   blocks: content.map((b) => b.type),
 };
@@ -40,6 +41,10 @@ say({
   is_error: false,
   num_turns: 1,
   total_cost_usd: 0.01,
-  modelUsage: { haiku: { inputTokens: 100, outputTokens: 20, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 } },
+  // Крім основної моделі, CLI буває викликає службову (haiku) — вона йде першою, щоб тест це ловив
+  modelUsage: {
+    'claude-haiku-5-5': { inputTokens: 100, outputTokens: 20, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
+    'claude-sonnet-5-5': { inputTokens: 100, outputTokens: 10, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 },
+  },
   result: '```json\n' + JSON.stringify(result) + '\n```',
 });

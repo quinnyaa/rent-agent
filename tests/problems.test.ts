@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { HttpError } from '../src/http.ts';
+import { HttpError, RedirectError } from '../src/http.ts';
 
 const logFile = join(mkdtempSync(join(tmpdir(), 'fake-claude-')), 'log');
 let claude: typeof import('../src/claude.ts');
@@ -20,6 +20,8 @@ describe('describeProblem', () => {
     const d = (err: unknown) => problems.describeProblem('сторінка', err);
     expect(d(new HttpError(429, 'u'))).toBe('bazos блокує запити (HTTP 429)');
     expect(d(new HttpError(503, 'u'))).toBe('bazos недоступний (HTTP 503)');
+    // Без адрес у рядку — інакше кожне оголошення було б окремою причиною
+    expect(d(new RedirectError('u', 'v'))).toBe('bazos: неочікуваний редирект (блокування або технічні роботи?)');
     expect(d(new TypeError('fetch failed'))).toBe('немає зв’язку з bazos (мережа/тайм-аут)');
     expect(d(new Error('не знайдено опис'))).toBe('сторінка не розпарсилась: не знайдено опис');
     expect(problems.describeProblem('сторінка', new HttpError(503, 'u'), 'nehnutelnosti')).toBe('nehnutelnosti недоступний (HTTP 503)');

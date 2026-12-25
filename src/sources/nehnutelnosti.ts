@@ -1,6 +1,6 @@
 import { fetchPage, HttpError } from '../http.ts';
 import type { City } from '../cities.ts';
-import type { Listing, ListingSummary, SourceAdapter } from './types.ts';
+import { incompleteSearch, type Listing, type ListingSummary, type SourceAdapter } from './types.ts';
 
 // Деталі формату сторінок — docs/source-nehnutelnosti.md
 const BASE = 'https://www.nehnutelnosti.sk';
@@ -301,7 +301,7 @@ export const nehnutelnosti: SourceAdapter = {
 
   supports: (city: City) => !!city.nehnutelnostiPath,
 
-  async fetchSearch(city: City) {
+  async fetchSearch(city: City, warn: (msg: string) => void = console.warn) {
     const path = city.nehnutelnostiPath;
     if (!path) throw new Error(`nehnutelnosti: для міста ${city.name} пошук не налаштовано`);
     const byId = new Map<string, ListingSummary>();
@@ -316,9 +316,8 @@ export const nehnutelnosti: SourceAdapter = {
       // Дедуп: порядок може зсуватись між запитами
       for (const item of parsed.items) if (!byId.has(item.id)) byId.set(item.id, item);
     }
-    if (total !== null && byId.size < total * 0.9) {
-      console.warn(`nehnutelnosti: зібрано ${byId.size} унікальних з ${total} заявлених`);
-    }
+    const problem = incompleteSearch(byId.size, total);
+    if (problem) warn(problem);
     return [...byId.values()];
   },
 

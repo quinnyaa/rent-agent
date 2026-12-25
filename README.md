@@ -77,7 +77,8 @@ npm run schedule:install   # run automatically every 60 minutes
 **About the first run.** A search can return 150+ listings. On the first run only the newest `FIRST_RUN_LIMIT` (40) are
 analyzed; the rest are marked `skipped_initial`, so you are not flooded and your subscription limit is not burned at once.
 From then on only new listings and listings whose price changed are analyzed. The limit applies to each site separately
-(a site's first run is the first time it is searched for that city).
+(a site's first run is the first time it is searched for that city). The summary shows how many are still waiting
+(`💤 ще не аналізувались: N`); analyze some of them with `--backlog N` (see [Running](#running)).
 
 ## Configuration (`.env`)
 
@@ -89,6 +90,8 @@ From then on only new listings and listings whose price changed are analyzed. Th
 | `CLAUDE_TEXT_MODEL` | — | Same for the **text** model |
 | `CLAUDE_TEXT_EFFORT`, `CLAUDE_PHOTO_EFFORT` | — | Pin the effort level the same way |
 | `PHOTO_SCORE_MIN` | `5` | Minimum photo score (1–10) for a listing to be sent |
+| `NOTIFY_SCORE_MIN` | `7` | Matches with a lower text score arrive as one list instead of separate messages; `1` — all separately |
+| `TOP_PRICE_MAX` | city budget, else `800` | Overrides the [budget](#budget) for the top 12 only — leave it unset to use the budget. The top 12 only includes apartments up to this monthly total, € (with utilities when known). Separate messages are not affected |
 | `FIRST_RUN_LIMIT` | `40` | How many listings to analyze on the very first run |
 | `HEARTBEAT_HOUR` | `20` | After this hour (0–23) a daily "still alive" report is sent |
 | `CLAUDE_PARALLEL` | `4` | Concurrent `claude` calls. Site requests are still strictly sequential |
@@ -110,8 +113,7 @@ npm run schedule:model                  # show the current choice
 
 **Effort** is set separately for text and photos too: `low`, `medium`, `high`, `xhigh` or `max` (**Text effort** /
 **Photo effort** in the menu bar, or the commands below). Defaults: text `max`, photos — whatever the CLI picks for the
-model. For photos a higher effort lets the model think longer and can use up the limit faster. Text is analyzed with
-thinking turned off, so its effort makes almost no difference to cost.
+model. Both text and photos are analyzed with thinking turned off, so effort makes little difference to cost.
 
 ```bash
 npm run schedule:effort -- photo high
@@ -125,23 +127,47 @@ every run. Precedence, highest first: command-line flag (`--text-model`, `--mode
 `data/settings.env` → default. Effort has no command-line flag. An unknown value is ignored
 with a warning in the log. The `старт:` line of each run's log shows which models and effort levels were used.
 
+`sonnet` is an alias: the CLI decides which version it means. The version that actually answered is in the log (every
+`← Claude:` line) and in the Telegram summary (`фактично: …`). To pin one, add `SONNET_MODEL_ID=claude-sonnet-5-6` to
+`data/settings.env` (it is passed to `claude` as `ANTHROPIC_DEFAULT_SONNET_MODEL`; not set by default).
+
 Changing the photo model or effort does not re-score listings that were already analyzed (their photo score is cached). To
 re-evaluate them, use `--recheck <ids>` or reset their status (see [Troubleshooting](#troubleshooting)).
 
+### Budget
+
+Each city has its own maximum monthly price. In the menu bar pick **Budget** → **enter an amount** (it applies to the
+currently selected city), or use the terminal:
+
+```bash
+npm run schedule:budget -- kosice 950       # 100–10000 €
+npm run schedule:budget -- kosice default   # back to the default
+npm run schedule:budget -- kosice           # show the current one
+```
+
+It is stored in `data/settings.env` as `BUDGET_KOSICE=950` and applies from the next run to the search on both sites,
+to `{{budget}}` in `criteria.md` and to the top 12. If `criteria.md` has a fixed number instead of `{{budget}}`, the model
+keeps rejecting anything above that number. While no budget is set, the search uses the price from `src/cities.ts`, and
+the criteria and the top 12 use 800.
+
+After you raise the budget, everything that newly appears in the search is analyzed in the next run (`FIRST_RUN_LIMIT` does
+not apply), which uses your subscription limit. Listings that were already rejected are not re-evaluated.
+
 ## Make it yours
 
-The repository ships with the author's setup (Poprad, up to €750). These are the things to change:
+The repository ships with the author's setup (Poprad, up to €800). These are the things to change:
 
 | What | Where | Notes |
 |---|---|---|
-| Apartment requirements | `criteria.md` | Your personal file (gitignored). Plain text, re-read on every run. Replace the price cap, the wishes and the `[TODO: …]` lines. If the file is missing, `criteria.example.md` is used |
+| Apartment requirements | `criteria.md` | Your personal file (gitignored). Plain text, re-read on every run. Replace the wishes and the `[TODO: …]` lines. If the file is missing, `criteria.example.md` is used |
 | City, radius, price range | `src/cities.ts` | See below |
-| City | menu-bar icon → **City** (Poprad / Košice), or `bash scripts/schedule.sh city poprad\|kosice` (`data/settings.env`); `--city <key>` / `CITY` env override it | Applies to scheduled and manual runs; Telegram messages name the city |
+| City | menu-bar icon → **City** (Poprad / Košice / Prešov), or `bash scripts/schedule.sh city poprad\|kosice\|presov` (`data/settings.env`); `--city <key>` / `CITY` env override it | Applies to scheduled and manual runs; Telegram messages name the city |
+| Budget, per city | menu-bar icon → **Budget**, or `bash scripts/schedule.sh budget <city> <amount>` | See [Budget](#budget) |
 | Bot token, thresholds | `.env` | Gitignored |
 | Models and effort for text and photos | menu-bar icon or `bash scripts/schedule.sh model\|effort text\|photo <value>` | See [Models](#models) |
 | Schedule interval | menu-bar icon or `bash scripts/schedule.sh interval 60\|180\|300\|1440` | 60 by default |
 | launchd job name | `LABEL` in `scripts/schedule.sh` **and** `scripts/swiftbar/rent-agent.1m.sh` | `com.rentagent.poprad`. No need to change it; if you do, run `npm run schedule:uninstall` first |
-| Message language | `prompts/*.md` and the strings in `src/telegram.ts`, `src/run.ts` | The prompts ask the model to answer in Ukrainian — change that instruction for another language |
+| Message language | `prompts/*.md` and the strings in `src/telegram.ts`, `src/runner.ts` | The prompts ask the model to answer in Ukrainian — change that instruction for another language |
 | Another listings site | `src/sources/` | See [Development](#development) |
 
 **Adding your city.** Open reality.bazos.sk, pick *Prenájom → Byty*, set the location, radius and price, and search.
@@ -157,7 +183,8 @@ zilina: {
 
 `hlokalita` is the postal code, `humkreis` the radius in km, `cenaod` / `cenado` the price range. Keep **only** these
 six parameters, in this order — extra ones from the browser URL (`rubriky`, `Submit`, `crp`, `kitx`) break pagination.
-Keep the price cap consistent with `criteria.md`.
+`cenado` is the default cap until you set a [budget](#budget) for the city. Also add the key to the `city` and `budget`
+commands in `scripts/schedule.sh`, and to `CITY_KEYS` / `city_name` in the plugin.
 
 **nehnutelnosti.sk (optional, per city).** Open nehnutelnosti.sk, set the city, *Prenájom*, the categories and the price
 range, and copy the path with the query string from the address bar into the same city entry:
@@ -171,8 +198,9 @@ A city without `nehnutelnostiPath` simply skips this source. The category ids ar
 `docs/source-nehnutelnosti.md`. Agencies often post the same flat on both sites. A listing is treated as a duplicate only when it is certain: the
 same price and the same ad text (ignoring whitespace, case and contact details) as a listing from the other site that
 already has a verdict. Such a duplicate is not analyzed or sent again — it inherits the verdict and is marked
-`дублікат <site>:<id>` in `reject_reason`. Anything less certain is analyzed and sent as usual. The top-10 in the run
-summary is built separately for each site.
+`дублікат <site>:<id>` in `reject_reason`. Anything less certain is analyzed and sent as usual. The top 12 in the run
+summary covers all sites together and shows such a pair once. In the top only, listings
+from different sites with the same price, rooms, area and street are also shown once, even if their texts differ.
 
 **Files that stay on your machine** (gitignored): `.env`, `criteria.md`, `shortlist.md`, `data/` (database, photos,
 logs), `.claude/settings.local.json`.
@@ -183,14 +211,18 @@ logs), `.claude/settings.local.json`.
 npm run once                              # one run
 npm run once -- --dry-run                 # no Telegram: messages are printed to the console
 npm run once -- --limit 5                 # process at most 5 listings
+npm run once -- --backlog 20              # also analyze up to 20 listings skipped on the first run
 npm run once -- --model sonnet            # another model for photos, this run only
 npm run once -- --text-model opus         # another model for text, this run only
-npm run once -- --city kosice             # another city (poprad | kosice | mikulas | bratislava)
-npm run once -- --city kosice --digest    # no per-listing messages: only a summary with the top 10
+npm run once -- --city kosice             # another city (poprad | kosice | presov | mikulas | bratislava)
+npm run once -- --city kosice --digest    # no per-listing messages: only a summary with the top 12
 npm run once -- --recheck 195366854,196650963   # re-analyze these listings from the database
 npm run sync                              # normal run + remove listings that disappeared from the site
 npm run sync -- --dry-run --limit 0       # only show what would be removed
 ```
+
+`--backlog N` takes listings with the status `skipped_initial` that are in the current search, in search order, after the
+new ones and within `--limit`. The default is 0, because each one uses your subscription limit.
 
 A real run (`npm run once` without `--dry-run`) sends Telegram messages and uses your subscription limit.
 To experiment without touching your real database:
@@ -200,7 +232,7 @@ DATA_DIR=/tmp/rent-test npm run once -- --dry-run --limit 3
 ```
 
 If you use Claude Code, the repository also includes a subagent (`.claude/agents/rent-city-scan.md`) for a one-off scan
-of a city: ask Claude Code something like "analyze all apartments in Liptovský Mikuláš and send only the top 10".
+of a city: ask Claude Code something like "analyze all apartments in Liptovský Mikuláš and send only the top 12".
 
 ## Run it on a schedule (launchd)
 
@@ -262,6 +294,7 @@ open -a SwiftBar
   - **Sync with the site** — a run plus removal of listings that are gone (see above).
   - **Schedule** submenu — every hour / 3 h / 5 h / once a day / off; the current one is ticked. Switching does not
     start a run.
+  - **Budget** submenu — opens a window to type the maximum price for the selected city (see [Budget](#budget)).
   - **Text model** and **Photo model** submenus — `sonnet` / `opus` / `haiku`, chosen separately (see
     [Models](#models)).
   - **Text effort** and **Photo effort** submenus — `low` … `max`; photos also have "default" (the CLI decides).
@@ -269,7 +302,10 @@ open -a SwiftBar
 ## How it works
 
 1. **Collect.** Walks all search pages and de-duplicates by listing id. New listings and listings with a changed price
-   go to processing; for the rest only `last_seen` is updated.
+   go to processing; for the rest only `last_seen` is updated. A listing rejected for having no photos is checked again
+   once if a thumbnail appears in the search. If noticeably fewer listings were collected than the site reports, the
+   summary says so. A bazos listing re-posted under a new id (same city, price and text, and the old page is gone) keeps
+   its old verdict and is not sent again; deleted listings are remembered for 60 days for this.
 2. **Text.** Opens the listing page and sends the full description to `claude -p` together with `criteria.md`
    (`prompts/text.md`). The model first checks each must-have requirement, then gives a verdict: `yes`, `maybe` or `no`.
    When in doubt it must answer `maybe`, not `no` — missing a good apartment is worse than looking at an extra one.
@@ -283,7 +319,7 @@ open -a SwiftBar
    caption) and appended to `shortlist.md`.
 
 Listings are processed concurrently, but all site requests share one sequential queue (pages 2–5 s apart, photos
-0.5–1 s apart) and at most `CLAUDE_PARALLEL` Claude calls run at once. The log shows tokens and an approximate cost for
+0.5–1 s apart; photos go ahead of waiting pages, so the first matches arrive early) and at most `CLAUDE_PARALLEL` Claude calls run at once. The log shows tokens and an approximate cost for
 every call. If the subscription limit is hit, processing stops and unfinished listings are picked up by the next run.
 
 State lives in SQLite (`data/rent.db`, table `listings`):
@@ -293,21 +329,32 @@ State lives in SQLite (`data/rent.db`, table `listings`):
 | `new` | not processed yet |
 | `pending_analysis` | an error or a Claude/site limit; retried on the next run (up to 5 attempts) |
 | `rejected` | does not fit; the reason is in `reject_reason` |
-| `matched` | fits but not sent yet (dry run or Telegram failure); sent by the next normal run |
+| `matched` | fits but not sent yet (dry run or Telegram failure); sent by the next normal run, if the page still opens |
 | `notified` | sent |
-| `skipped_initial` | skipped on the first run |
+| `skipped_initial` | skipped on the first run; analyzed only with `--backlog` or after a price change |
 
-Listings that no longer open on the site are deleted from the database together with their photos.
+Listings that no longer open on the site are deleted from the database together with their photos. An unexpected redirect
+(a block, a maintenance page) does not count as gone.
 
 ## What you get in Telegram
 
 - **A message per matching apartment**: photos and a caption with the price, a block of facts (heating, floor heating,
-  dishwasher, washing machine, furniture, air conditioning, balcony, floor, parking — "not stated" when unknown) and
-  pros/cons.
+  dishwasher, washing machine, furniture, air conditioning, balcony, floor, parking, deposit, move-in date and lease term —
+  "not stated" when unknown), the price history if the price changed, and pros/cons.
+- **👍 / 👎 buttons** in a short reply under each of those messages (Telegram albums cannot carry buttons). Votes never filter
+  anything. Once there are 20 rated apartments with at least 5 of each kind, the most recent ones are shown to the model as a
+  hint (`prompts/taste.md`): it may shift the score by one point, never the verdict. The summary then also reminds you to
+  refine `criteria.md`; `npm run feedback` prints what you liked and disliked, with the facts about each apartment. Telegram keeps a press for 24 hours: the menu-bar plugin collects them every minute while the Mac is
+  awake, and every run collects them too.
+- **🤖 AI photos.** If photos look AI-generated or have furniture drawn in, the message, the list and the top say so. The
+  listing is not rejected for it.
+- **One list of weaker matches** (text score below `NOTIFY_SCORE_MIN`) instead of a message for each.
 - **A summary after every run that analyzed something**: how many were analyzed, matched, rejected and postponed, with a
-  reason for the postponed ones. If nothing new appeared, a short "no new apartments" note.
-- **Top 10 per site** of the matching apartments that are still online, ranked by fit and photo score. Each candidate is
-  re-checked before sending; apartments appearing in the top for the first time are marked **NEW**.
+  reason for the postponed ones. If nothing new appeared, a short "no new apartments" note. Matches that Telegram did
+  not accept last time are sent first and counted separately (`📨 дослано з минулого разу: N`).
+- **One top 12 across all sites** of the matching apartments that are still online, ranked by fit and photo score. Each candidate is
+  re-checked before sending; apartments appearing in the top for the first time are marked **NEW**. Reserved ones are
+  marked `🔒 зарезервовано` and ranked below all the available ones.
 - **Alerts** (at most once per 6 hours per type): the search returned nothing, the parser crashed, several listing pages
   failed to parse, or the Claude CLI login expired (`claude auth login` fixes it).
 - **A daily heartbeat** with the day's totals, so you know the agent is alive.

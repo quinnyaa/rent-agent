@@ -1,0 +1,68 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TelegramNotifier } from '../src/telegram.ts';
+
+const ok = () => Response.json({ ok: true });
+const tooMany = (sec: number) => Response.json({ ok: false, description: 'Too Many Requests', parameters: { retry_after: sec } }, { status: 429 });
+
+/** Фейковий Telegram: пам'ятає час, метод і максимум одночасних запитів; `reply` вирішує, що відповісти на n-й. */
+function server(reply: (n: number) => Response | Error) {
+  const calls: { at: number; method: string }[] = [];
+  const state = { calls, parallel: 0, max: 0 };
+  const t0 = Date.now();
+  vi.stubGlobal('fetch', async (url: string) => {
+    calls.push({ at: Date.now() - t0, method: url.split('/').pop()! });
+    state.max = Math.max(state.max, ++state.parallel);
+    const r = reply(calls.length);
+    await new Promise((done) => setTimeout(done, 1000));
+    state.parallel--;
+    if (r instanceof Error) throw r;
+    return r;
+  });
+  return state;
+}
+const settled = async <T>(p: Promise<T>[]) => {
+  const all = Promise.allSettled(p);
+  await vi.runAllTimersAsync();
+  return (await all).map((r) => r.status);
+};
+
+describe('TelegramNotifier: одна черга і спільна пауза (баг 4)', () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('одночасні альбоми й повідомлення йдуть строго по одному, у порядку викликів', async () => {
+    const s = server(ok);
+    const tg = new TelegramNotifier('t', 'c');
+    expect(await settled([tg.sendListing('a', []), tg.sendMessage('b'), tg.sendListing('c', [])])).toEqual(['fulfilled', 'fulfilled', 'fulfilled']);
+    expect(s.max).toBe(1);
+    expect(s.calls.map((c) => c.method)).toEqual(['sendMediaGroup', 'sendMessage', 'sendMediaGroup']);
+  });
+
+  it('429 зупиняє всю чергу на retry_after; багато 429 поспіль не з\'їдають спроби', async () => {
+    const s = server((n) => (n <= 6 ? tooMany(5) : ok()));
+    const tg = new TelegramNotifier('t', 'c');
+    expect(await settled(Array.from({ length: 6 }, (_, i) => tg.sendListing(String(i), [])))).toEqual(Array(6).fill('fulfilled'));
+    expect(s.max).toBe(1);
+    expect(s.calls).toHaveLength(12); // 6 відмов + 6 успішних
+    for (let i = 1; i <= 6; i++) expect(s.calls[i].at - s.calls[i - 1].at).toBeGreaterThanOrEqual(6000);
+  });
+
+  it('завелика пауза — помилка без вічного очікування; черга після неї живе', async () => {
+    const s = server((n) => (n === 1 ? tooMany(100_000) : ok()));
+    const tg = new TelegramNotifier('t', 'c');
+    expect(await settled([tg.sendMessage('a'), tg.sendMessage('b')])).toEqual(['rejected', 'rejected']);
+    expect(s.calls).toHaveLength(1); // під час паузи Telegram не чіпаємо
+    vi.setSystemTime(Date.now() + 100_010_000);
+    expect(await settled([tg.sendMessage('c')])).toEqual(['fulfilled']);
+  });
+
+  it('мережева помилка — 3 спроби, наступне повідомлення все одно йде', async () => {
+    const s = server((n) => (n <= 3 ? new Error('fetch failed') : ok()));
+    const tg = new TelegramNotifier('t', 'c');
+    expect(await settled([tg.sendMessage('a'), tg.sendMessage('b')])).toEqual(['rejected', 'fulfilled']);
+    expect(s.calls).toHaveLength(4);
+  });
+});

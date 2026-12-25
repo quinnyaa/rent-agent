@@ -10,6 +10,7 @@ beforeAll(async () => {
   process.env.CLAUDE_BIN = new URL('./bin/fake-claude.mjs', import.meta.url).pathname;
   process.env.CLAUDE_PARALLEL = '4';
   process.env.FAKE_CLAUDE_LOG = logFile;
+  delete process.env.ANTHROPIC_DEFAULT_SONNET_MODEL;
   process.env.ANTHROPIC_API_KEY = 'sk-should-not-leak';
   claude = await import('../src/claude.ts');
 });
@@ -47,6 +48,29 @@ describe('runClaude', () => {
   it('без thinking:false роздуми не чіпаються', async () => {
     const out = claude.extractJson(await claude.runClaude('hi', { model: 'sonnet' })) as { thinking: string | null };
     expect(out.thinking).toBeNull();
+  });
+
+  it('справжня модель із modelUsage — у лозі й у зведенні по кроках, службова haiku не заважає', async () => {
+    const lines: string[] = [];
+    await claude.runClaude('hi', { model: 'sonnet', tag: 'текст', log: (m) => lines.push(m) });
+    await claude.runClaude('hi', { model: 'haiku', tag: 'фото (3 шт.)' });
+    expect(lines.at(-1)).toContain('claude-sonnet-5-5');
+    expect(claude.actualModels()).toMatchObject({ текст: ['claude-sonnet-5-5'], фото: ['claude-haiku-5-5'] });
+  });
+
+  it('mainModel: повний ID, інша родина, порожньо', () => {
+    const usage = { 'claude-haiku-5-5': { outputTokens: 5 }, 'claude-opus-5-6': { outputTokens: 50 } };
+    expect(claude.mainModel(usage, 'haiku')).toBe('claude-haiku-5-5');
+    expect(claude.mainModel(usage, 'sonnet')).toBe('claude-opus-5-6');
+    expect(claude.mainModel(undefined, 'sonnet')).toBeUndefined();
+  });
+
+  it('SONNET_MODEL_ID іде в ANTHROPIC_DEFAULT_SONNET_MODEL; не задано — змінної немає', async () => {
+    const env = async () => (claude.extractJson(await claude.runClaude('hi', { model: 'sonnet' })) as { sonnetId: string | null }).sonnetId;
+    expect(await env()).toBeNull();
+    claude.pinSonnet('claude-sonnet-5-6');
+    expect(await env()).toBe('claude-sonnet-5-6');
+    claude.pinSonnet(undefined);
   });
 
   it('formatUsage рахує токени з modelUsage', () => {

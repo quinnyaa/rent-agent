@@ -1,5 +1,5 @@
 import { ClaudeAuthError, ClaudeLimitError } from './claude.ts';
-import { BlockedError, HttpError } from './http.ts';
+import { BlockedError, HttpError, RedirectError } from './http.ts';
 
 /** Що робити, коли CLI не авторизований — один текст для підсумку, алерта і логу. */
 export const AUTH_HINT = 'Claude не авторизований — виконай на Mac: claude auth login';
@@ -23,6 +23,7 @@ export function describeProblem(stage: 'сторінка' | 'текст' | 'фо
       if (err.status >= 500) return `${site} недоступний (HTTP ${err.status})`;
       return `${site}: HTTP ${err.status}`;
     }
+    if (err instanceof RedirectError) return `${site}: неочікуваний редирект (блокування або технічні роботи?)`;
     if (err instanceof BlockedError) return `${site}: адреса поза сайтом або завелика відповідь`;
     if (NETWORK_RE.test(message) || /timeout|aborted/i.test(message)) return `немає зв’язку з ${site} (мережа/тайм-аут)`;
     return `сторінка не розпарсилась: ${short(message)}`;

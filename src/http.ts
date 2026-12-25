@@ -6,8 +6,11 @@ const PAGE_DELAY: [number, number] = [2000, 5000];
 const IMAGE_DELAY: [number, number] = [500, 1000];
 
 let lastRequestAt = 0;
-// Усі запити до сайтів — строго послідовно через одну чергу, навіть якщо аналіз іде паралельно
-let queue: Promise<unknown> = Promise.resolve();
+// Усі запити до сайтів — строго послідовно через одну чергу, навіть якщо аналіз іде паралельно.
+// Фото — попереду сторінок, що ще чекають: інакше перша квартира приходить лише після відкриття всіх сторінок
+// (75 оголошень — 6 хв). Кількість запитів і паузи від цього не змінюються.
+const waiting: Record<'photo' | 'page', (() => Promise<void>)[]> = { photo: [], page: [] };
+let working = false;
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -19,8 +22,16 @@ async function politeDelay([min, max]: [number, number]) {
 }
 
 export class HttpError extends Error {
-  constructor(public status: number, url: string) {
+  /** finalUrl — адреса після редиректів: 404 на ній ще не означає, що немає самої `url`. */
+  constructor(public status: number, url: string, public finalUrl: string = url) {
     super(`HTTP ${status} for ${url}`);
+  }
+}
+
+/** Сайт перенаправив не туди, куди веде видалене оголошення (блокування, технічні роботи) — це не «видалено». */
+export class RedirectError extends Error {
+  constructor(url: string, to: string) {
+    super(`неочікуваний редирект ${url} → ${to}`);
   }
 }
 
@@ -99,7 +110,7 @@ async function fetchWithRetry(url: string, delay: [number, number], maxBytes: nu
       if (res.ok) return { body: await readLimited(res, maxBytes), url: finalUrl };
       await res.body?.cancel();
       // 4xx (крім 429) — повтор не допоможе
-      if (attempt >= 2 || (res.status < 500 && res.status !== 429)) throw new HttpError(res.status, url);
+      if (attempt >= 2 || (res.status < 500 && res.status !== 429)) throw new HttpError(res.status, url, finalUrl);
     } catch (err) {
       if (err instanceof HttpError || err instanceof BlockedError || attempt >= 2) throw err;
     }
@@ -107,10 +118,18 @@ async function fetchWithRetry(url: string, delay: [number, number], maxBytes: nu
   }
 }
 
-function enqueue<T>(task: () => Promise<T>): Promise<T> {
-  const run = queue.then(task);
-  queue = run.catch(() => undefined);
-  return run;
+function enqueue<T>(kind: 'photo' | 'page', task: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    waiting[kind].push(() => task().then(resolve, reject));
+    void work();
+  });
+}
+
+async function work() {
+  if (working) return;
+  working = true;
+  for (let next; (next = waiting.photo.shift() ?? waiting.page.shift()); ) await next();
+  working = false;
 }
 
 export function fetchText(url: string): Promise<string> {
@@ -119,7 +138,7 @@ export function fetchText(url: string): Promise<string> {
 
 /** Як fetchText, але ще й повертає кінцеву адресу після редиректів. */
 export function fetchPage(url: string): Promise<{ text: string; url: string }> {
-  return enqueue(async () => {
+  return enqueue('page', async () => {
     const page = await fetchWithRetry(url, PAGE_DELAY, MAX_PAGE_BYTES);
     return { text: page.body.toString('utf-8'), url: page.url };
   });
@@ -127,7 +146,7 @@ export function fetchPage(url: string): Promise<{ text: string; url: string }> {
 
 /** HEAD без переходу за редиректом: статус і Location. Помилки мережі — кидає. */
 export function headPage(url: string): Promise<{ status: number; location: string | null }> {
-  return enqueue(async () => {
+  return enqueue('page', async () => {
     assertAllowedUrl(url);
     await politeDelay(PAGE_DELAY);
     const res = await fetch(url, { method: 'HEAD', redirect: 'manual', headers: HEADERS, signal: AbortSignal.timeout(30_000) });
@@ -136,5 +155,5 @@ export function headPage(url: string): Promise<{ status: number; location: strin
 }
 
 export function fetchBuffer(url: string): Promise<Buffer> {
-  return enqueue(async () => (await fetchWithRetry(url, IMAGE_DELAY, MAX_IMAGE_BYTES)).body);
+  return enqueue('photo', async () => (await fetchWithRetry(url, IMAGE_DELAY, MAX_IMAGE_BYTES)).body);
 }

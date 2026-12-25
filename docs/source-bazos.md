@@ -30,7 +30,7 @@ https://reality.bazos.sk/prenajmu/byt/?hledat=&hlokalita=05801&humkreis=5&cenaod
   | Поле | Селектор | Приклад |
   |---|---|---|
   | посилання + заголовок | `h2.nadpis a` | `/inzerat/196497972/kompletne-zariadeny-2-izbovy-byt-v-novostavbe-jedlicka.php` |
-  | мініатюра | `img.obrazek` | `https://www.bazos.sk/img/1t/972/196497972.jpg?t=…` (відсутня, якщо фото немає) |
+  | мініатюра | `img.obrazek` | `https://www.bazos.sk/img/1t/972/196497972.jpg?t=…`; якщо фото немає, `img.obrazek` теж є, але це заглушка `https://www.bazos.sk/obrazky/empty.gif` (перевірено 2026-12-23) |
   | дата | `span.velikost10` → текст `[3.11. 2026]` | |
   | TOP | `span.ztop` (title: `TOP 4x Platí do 12.11. 2026`) | |
   | короткий опис | `div.popis` (обрізаний, закінчується на ` ...`) | |
@@ -48,7 +48,7 @@ https://reality.bazos.sk/prenajmu/byt/?hledat=&hlokalita=05801&humkreis=5&cenaod
 
 - Offset у шляху, крок 20: `/prenajmu/byt/`, `/prenajmu/byt/20/`, `/prenajmu/byt/40/`, … з тими ж query-параметрами.
 - Загальна кількість: `div.listainzerat .inzeratynadpis` → `Zobrazených 1-20 inzerátov z 152`
-  (regex `z (\d+)`).
+  Число може бути з пробілом чи nbsp між тисячами (`z 1 234`).
 - Блок `div.strankovani`, посилання «Ďalšia» (наступна) відсутнє на останній сторінці.
 - Алгоритм: ходити по offset 0, 20, 40… поки сторінка не порожня і offset < total.
   Запобіжник: максимум 30 сторінок.
@@ -60,7 +60,8 @@ https://reality.bazos.sk/prenajmu/byt/?hledat=&hlokalita=05801&humkreis=5&cenaod
   хронологічному місці.
 - Але порядок може зсуватися між запитами (нове оголошення під час обходу → картка «переїжджає» на
   наступну сторінку), тому дедуп за ID через `Map` обов'язковий.
-- Якщо кількість зібраних унікальних ID сильно менша за `total` → попередження в лог.
+- Якщо зібрано менше 90% від `total` або обхід уперся в 30 сторінок → знайдене обробляється, а попередження йде в лог,
+  підсумок Telegram і `runs.error`. Менша різниця — звичайний зсув між сторінками.
 
 ### Ціна
 
@@ -92,6 +93,13 @@ URL: `https://reality.bazos.sk/inzerat/<ID>/<slug>.php`
 
 **Пастка:** нижче на сторінці є блок «podobné inzeráty» (`div.podobne` + картки `div.inzeraty`)
 з власними датами і `span.ztop`. Дату/TOP шукати **лише всередині** `div.inzeratydetnadpis`.
+
+### Видалене оголошення
+
+- `301` на `https://reality.bazos.sk/inzeraty/<частина slug>/` замість 404 (перевірено HEAD-запитом 2026-12-23:
+  `/inzerat/198619770/atraktivny-2-izbovy-byt-….php` → `/inzeraty/atraktivny-2/`).
+- Видаленим вважаємо лише такий редирект (хост саме `reality.bazos.sk`) або 404/410 самої сторінки. Будь-який інший
+  редирект — невідомо: `isAlive` → `null`, `fetchListing` → `RedirectError` (оголошення лишається `pending_analysis`).
 
 ### Фото
 

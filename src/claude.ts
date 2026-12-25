@@ -35,6 +35,9 @@ const waiting: (() => void)[] = [];
 let limitHit: string | null = null;
 let authFailed = false;
 let succeeded = false;
+let sonnetId: string | undefined;
+/** Які моделі справді відповідали: крок («текст», «фото») → ID з modelUsage. */
+const used = new Map<string, Set<string>>();
 
 /** Не більше MAX_PARALLEL процесів claude одночасно. */
 async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
@@ -53,6 +56,11 @@ export const claudeAuthFailed = () => authFailed;
 /** Хоч один виклик у цьому запуску пройшов — отже, CLI авторизований. */
 export const claudeSucceeded = () => succeeded;
 
+/** Точна версія для аліаса `sonnet` (SONNET_MODEL_ID у settings.env); undefined — обирає CLI. */
+export const pinSonnet = (id: string | undefined) => void (sonnetId = id);
+/** Справжні ID моделей цього запуску по кроках: { текст: ['claude-sonnet-5-5'], … }. */
+export const actualModels = (): Record<string, string[]> => Object.fromEntries([...used].map(([step, ids]) => [step, [...ids]]));
+
 const systemPrompt = () => readFileSync(new URL('../prompts/system.md', import.meta.url), 'utf-8').trim();
 
 const AUTH_RE = /failed to authenticate|token has expired|re-authenticate|invalid api key|please run \/login|not logged in|authentication_error/i;
@@ -65,6 +73,7 @@ function childEnv(): NodeJS.ProcessEnv {
   delete env.ANTHROPIC_AUTH_TOKEN;
   // Якщо скрипт запущено зсередини сесії Claude Code
   delete env.CLAUDECODE;
+  if (sonnetId) env.ANTHROPIC_DEFAULT_SONNET_MODEL = sonnetId;
   return env;
 }
 
@@ -91,8 +100,12 @@ async function spawnClaude(prompt: string, opts: ClaudeOptions): Promise<string>
   const mode = `${opts.model}${opts.effort ? `, effort ${opts.effort}` : ''}${opts.thinking === false ? ', без роздумів' : ''}`;
   opts.log?.(`→ Claude: ${tag} відправлено (${mode})`);
   try {
-    const { result, usage } = await spawnClaudeRaw(prompt, opts);
-    opts.log?.(`← Claude: ${tag} отримано за ${secs()}${usage ? ` · ${usage}` : ''}`);
+    const { result, usage, model } = await spawnClaudeRaw(prompt, opts);
+    opts.log?.(`← Claude: ${tag} отримано за ${secs()}${model ? ` · ${model}` : ''}${usage ? ` · ${usage}` : ''}`);
+    if (model) {
+      const step = tag.split(' ')[0]; // «фото (11 шт.)» → «фото»
+      used.set(step, (used.get(step) ?? new Set()).add(model));
+    }
     return result;
   } catch (err) {
     opts.log?.(`✗ Claude: ${tag} помилка за ${secs()}`);
@@ -117,6 +130,15 @@ interface ClaudeResult {
   total_cost_usd?: number;
   /** Сумарно за всі запити процесу, по моделях (включно зі службовими викликами CLI). */
   modelUsage?: Record<string, ModelUsage>;
+}
+
+/**
+ * Яка модель справді відповідала. У modelUsage бувають і службові виклики CLI (haiku), тож беремо модель замовленої
+ * родини (аліас sonnet → claude-sonnet-…), а якщо такої немає — ту, що видала найбільше токенів.
+ */
+export function mainModel(usage: Record<string, ModelUsage> | undefined, requested: string): string | undefined {
+  const byOutput = Object.entries(usage ?? {}).sort((a, b) => (b[1].outputTokens ?? 0) - (a[1].outputTokens ?? 0)).map(([id]) => id);
+  return byOutput.find((id) => id.includes(requested)) ?? byOutput[0];
 }
 
 /** «вхід 3200 (кеш 0), вихід 450, ходів 1, ≈$0.0095» — для логу, щоб бачити витрати токенів. */
@@ -158,7 +180,7 @@ function parseResult(stdout: string): ClaudeResult | undefined {
   return undefined;
 }
 
-function spawnClaudeRaw(prompt: string, opts: ClaudeOptions): Promise<{ result: string; usage?: string }> {
+function spawnClaudeRaw(prompt: string, opts: ClaudeOptions): Promise<{ result: string; usage?: string; model?: string }> {
   const args = [
     '-p',
     // stream-json на вході — щоб передати фото прямо в повідомленні; на виході він тоді обов'язковий (з --verbose)
@@ -208,7 +230,7 @@ function spawnClaudeRaw(prompt: string, opts: ClaudeOptions): Promise<{ result: 
       if (code !== 0 || !out || out.is_error || typeof out.result !== 'string') {
         return reject(new ClaudeError(`claude (код ${code}, ${out?.subtype ?? '-'}): ${message.slice(0, 500)}`));
       }
-      resolve({ result: out.result, usage: formatUsage(out) });
+      resolve({ result: out.result, usage: formatUsage(out), model: mainModel(out.modelUsage, opts.model) });
     });
 
     // Процес може впасти раніше, ніж дочитає великий stdin з фото — помилку запису обробить 'close'

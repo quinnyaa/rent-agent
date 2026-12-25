@@ -18,16 +18,23 @@ export const CITIES: Record<string, City> = {
   poprad: {
     key: 'poprad',
     name: 'Poprad',
-    bazosQuery: '?hledat=&hlokalita=05801&humkreis=5&cenaod=&cenado=750&order=',
+    bazosQuery: '?hledat=&hlokalita=05801&humkreis=5&cenaod=&cenado=800&order=',
     // categories: 11/12/300001 — 1/2/3-кімнатні, 16 apartmány, 17 lofty, 18 mezonety, 200000 domy (docs/source-nehnutelnosti.md)
     nehnutelnostiPath:
-      '/vysledky/poprad/prenajom?categories=11&categories=12&categories=300001&categories=16&categories=17&categories=18&categories=200000&priceTo=750&priceFrom=300',
+      '/vysledky/poprad/prenajom?categories=11&categories=12&categories=300001&categories=16&categories=17&categories=18&categories=200000&priceTo=800&priceFrom=300',
   },
   kosice: {
     key: 'kosice',
     name: 'Košice',
     // Канонічна форма, як у посиланнях пагінації bazos: зайві rubriky/Submit/crp/kitx ламають сторінки 2+
-    bazosQuery: '?hledat=&hlokalita=04001&humkreis=5&cenaod=400&cenado=750&order=',
+    bazosQuery: '?hledat=&hlokalita=04001&humkreis=5&cenaod=400&cenado=800&order=',
+  },
+  presov: {
+    key: 'presov',
+    name: 'Prešov',
+    bazosQuery: '?hledat=&hlokalita=08001&humkreis=5&cenaod=&cenado=700&order=',
+    nehnutelnostiPath:
+      '/vysledky/presov/prenajom?categories=11&categories=12&categories=300001&categories=16&categories=17&categories=18&categories=200000&priceTo=700&priceFrom=300',
   },
   mikulas: {
     key: 'mikulas',
@@ -42,6 +49,28 @@ export const CITIES: Record<string, City> = {
 };
 
 export const DEFAULT_CITY = CITIES.poprad;
+
+/**
+ * Місто з іншою верхньою межею ціни в пошуку (`cenado` на bazos, `priceTo` на nehnutelnosti); решта фільтра без змін.
+ * Нижня межа, не менша за бюджет, прибирається: порожній діапазон дав би 0 оголошень і хибний алерт «пошук зламався».
+ */
+export function withBudget(city: City, budget: number): City {
+  const keepMin = (min: string) => (Number(min) < budget ? min : '');
+  let path = city.nehnutelnostiPath;
+  if (path) {
+    path = path
+      .replace(/([?&])priceTo=\d*/, `$1priceTo=${budget}`)
+      .replace(/&priceFrom=(\d*)/, (m, min: string) => (keepMin(min) ? m : ''));
+    if (!/[?&]priceTo=/.test(path)) path += `${path.includes('?') ? '&' : '?'}priceTo=${budget}`;
+  }
+  return {
+    ...city,
+    bazosQuery: city.bazosQuery
+      .replace(/cenado=\d*/, `cenado=${budget}`)
+      .replace(/cenaod=(\d*)/, (_m, min: string) => `cenaod=${keepMin(min)}`),
+    nehnutelnostiPath: path,
+  };
+}
 
 export function getCity(key: string | undefined): City {
   if (!key) return DEFAULT_CITY;

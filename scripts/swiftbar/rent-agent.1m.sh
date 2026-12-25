@@ -6,7 +6,7 @@
 #
 # Плагін SwiftBar: значок у рядку меню + меню керування. Оновлюється раз на хвилину (1m у назві).
 # Встановлюється як symlink у папку плагінів SwiftBar, тому шлях до репозиторію береться з readlink.
-# Без мережі; SwiftBar дає мінімальне оточення, тому всі шляхи абсолютні.
+# Сам плагін у мережу не ходить (натискання 👍/👎 забирає scripts/feedback.sh у фоні); SwiftBar дає мінімальне оточення, тому всі шляхи абсолютні.
 set -u
 
 SRC="${BASH_SOURCE[0]}"
@@ -37,6 +37,16 @@ RUNNING=0
 if [ -f "$LOCK" ]; then
   PID="$(/usr/bin/tr -dc '0-9' < "$LOCK")"
   [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null && RUNNING=1
+fi
+
+# --- Оцінки 👍/👎 ---
+# Telegram тримає натискання лише добу, а прогони бувають раз на кілька днів — тому забираємо щохвилини, у фоні.
+# Лише якщо кнопки надсилались за останні 30 днів; паралельні запуски розводить data/feedback.lock.
+if [ -s "$DB" ]; then
+  BTN="$(/usr/bin/sqlite3 -cmd '.timeout 300' "$DB" \
+    "SELECT 1 FROM meta WHERE key = 'feedback:last_button' AND julianday('now') - julianday(value) < 30" 2>/dev/null)"
+  # Вивід перенаправлено повністю: SwiftBar чекає, доки хтось тримає stdout плагіна
+  if [ "$BTN" = "1" ]; then /usr/bin/nohup /bin/bash "$REPO/scripts/feedback.sh" </dev/null >/dev/null 2>&1 & fi
 fi
 
 # --- Стан launchd ---
@@ -86,15 +96,24 @@ PHOTO_MODEL="$(setting PHOTO_MODEL haiku "sonnet opus haiku")"
 TEXT_EFFORT="$(setting TEXT_EFFORT max "$EFFORTS")"
 PHOTO_EFFORT="$(setting PHOTO_EFFORT default "$EFFORTS")" # default — run.ts не передає --effort, рівень обирає CLI
 # Місто пошуку: ключ як у src/cities.ts; назва — як у listings.city / runs.city (для запитів до БД)
-CITY_KEYS="poprad kosice"
+CITY_KEYS="poprad kosice presov"
 CITY="$(setting CITY poprad "$CITY_KEYS")"
 city_name() {
   case "$1" in
     kosice) echo "Košice" ;;
+    presov) echo "Prešov" ;;
     *) echo "Poprad" ;;
   esac
 }
 CITY_NAME="$(city_name "$CITY")"
+# Бюджет «до» обраного міста: BUDGET_<МІСТО> у settings.env (межі — як у resolveBudget), інакше cenado з src/cities.ts
+BUDGET_BASE="$(/usr/bin/sed -n "/key: '$CITY'/,/cenado=/s/.*cenado=\([0-9]*\).*/\1/p" "$REPO/src/cities.ts")"
+BUDGET=""
+if [ -f "$SETTINGS" ]; then
+  BUDGET="$(/usr/bin/sed -n "s/^BUDGET_$(printf '%s' "$CITY" | /usr/bin/tr 'a-z' 'A-Z')=//p" "$SETTINGS" | /usr/bin/tail -1)"
+  case "$BUDGET" in *[!0-9]*|??????*) BUDGET="" ;; esac
+  [ -n "$BUDGET" ] && { [ "$BUDGET" -ge 100 ] && [ "$BUDGET" -le 10000 ] || BUDGET=""; }
+fi
 
 # --- Дані з БД (одним запитом) ---
 # Лише запуски/оголошення обраного міста (CITY у settings.env); інші міста не враховуються.
@@ -248,6 +267,15 @@ for C in $CITY_KEYS; do
 done
 echo "-----"
 echo "--Після вибору натисніть «Запустити зараз» — або дочекайтесь планового прогону | $DIM size=11"
+
+# --- Бюджет обраного міста: клік відкриває вікно, куди вписують суму (schedule.sh budget … ask) ---
+echo "Бюджет: до ${BUDGET:-$BUDGET_BASE} € | sfimage=eurosign.circle $TXT"
+echo "--Вписати суму для $CITY_NAME… | sfimage=pencil bash=/bin/bash param1=\"$SCHEDULE\" param2=budget param3=$CITY param4=ask terminal=false refresh=true"
+if [ -n "$BUDGET" ]; then
+  echo "--Повернути типовий ($BUDGET_BASE €) | sfimage=arrow.uturn.backward bash=/bin/bash param1=\"$SCHEDULE\" param2=budget param3=$CITY param4=default terminal=false refresh=true"
+fi
+echo "-----"
+echo "--У кожного міста свій бюджет; діє з наступного прогону | $DIM size=11"
 
 # --- Розклад: ✓ на поточному; зміна не запускає прогін. Під час прогону неактивне (перезавантаження агента вбило б його) ---
 if [ "$STATE" = "увімкнено" ] && [ -n "$INTERVAL_MIN" ]; then CUR="$INTERVAL_MIN"; else CUR="off"; fi

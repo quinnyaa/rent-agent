@@ -4,7 +4,8 @@
 # schedule.sh run-now / sync ставлять RUN_TRIGGER=manual (плагін). Не аргументом: parseArgs у run.ts строгий.
 set -u
 cd "$(dirname "$0")/.." || exit 1
-export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# ~/.local/bin — першим: там актуальний claude, який оновлюється сам; у /usr/local/bin лежить старий (npm)
+export PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 mkdir -p data/logs
 LOG="data/logs/$(date +%Y-%m-%d).log"
 if [ -z "${RUN_TRIGGER:-}" ] && [ $# -eq 0 ]; then RUN_TRIGGER="launchd"; fi

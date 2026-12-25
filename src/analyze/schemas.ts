@@ -34,6 +34,8 @@ export const TextResultSchema = z.object({
     washing_machine: loose,
     balcony: loose,
     parking: loose,
+    // Зарезервована (REZERVOVANÉ в заголовку чи тексті): лише позначка й місце в топі, на вердикт не впливає
+    reserved: loose,
     furnished: loose,
     district_or_street: loose,
     floor: loose,
@@ -59,6 +61,8 @@ export const PhotoResultSchema = z.object({
   furnished: z.enum(['yes', 'partly', 'no']).nullable().optional(),
   red_flags: z.array(z.string()),
   photos_look_real: z.boolean(),
+  // Згенеровані чи домальовані ШІ фото (зокрема віртуальні меблі): лише позначка, не відмова. У старих записах відсутнє
+  ai_photos: z.enum(['yes', 'maybe', 'no']).nullable().optional(),
   summary_uk: z.string(),
   // Техніка й зручності, які чітко видно на фото: true — видно, null — не видно (false не буває: «немає на фото» ≠ «немає»).
   // Доповнює extracted з тексту, коли там null. У старих записах відсутнє

@@ -11,6 +11,8 @@ export interface ListingSummary {
   location: string;
   date: string | null;
   isTop: boolean;
+  /** Чи є мініатюра на картці пошуку. Не задано — джерело цього не повідомляє. */
+  hasPhoto?: boolean;
 }
 
 /** Повне оголошення — однаковий формат для всіх джерел. */
@@ -31,10 +33,22 @@ export interface SourceAdapter {
   name: string;
   /** Чи налаштовано це джерело для міста. Якщо методу немає — джерело працює для всіх міст. */
   supports?(city: City): boolean;
-  /** Обходить усі сторінки пошуку для міста, повертає унікальні картки в порядку сайту. */
-  fetchSearch(city: City): Promise<ListingSummary[]>;
+  /**
+   * Обходить усі сторінки пошуку для міста, повертає унікальні картки в порядку сайту.
+   * Якщо зібрано помітно менше, ніж заявляє сайт, — `warn` із поясненням (іде в підсумок і runs.error).
+   */
+  fetchSearch(city: City, warn?: (msg: string) => void): Promise<ListingSummary[]>;
   /** Кидає HttpError 404/410, якщо оголошення видалене. */
   fetchListing(summary: ListingSummary): Promise<Listing>;
   /** Чи сторінка оголошення ще відкривається. null — не вдалося перевірити (мережа/5xx). */
   isAlive(url: string): Promise<boolean | null>;
+}
+
+/**
+ * Пояснення, якщо пошук зібрано не повністю; null — усе гаразд. До 10% різниці — звичайний зсув оголошень між
+ * сторінками під час обходу; `truncated` — обхід зупинив ліміт сторінок, тоді попереджаємо за будь-якої різниці.
+ */
+export function incompleteSearch(collected: number, total: number | null, truncated = false): string | null {
+  if (total === null || (truncated ? collected >= total : collected >= total * 0.9)) return null;
+  return `зібрано ${collected} з ${total} оголошень${truncated ? ' — досягнуто ліміту сторінок' : ' — пошук неповний'}`;
 }

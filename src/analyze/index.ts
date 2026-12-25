@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { DEFAULT_CITY } from '../cities.ts';
 import { askJson } from '../claude.ts';
 import { encodeForModel, MAX_PHOTOS } from '../photos.ts';
-import type { Effort } from '../settings.ts';
+import { DEFAULT_BUDGET, type Effort } from '../settings.ts';
 import type { Listing } from '../sources/types.ts';
 import { PhotoResultSchema, TextResultSchema, type PhotoResult, type TextResult } from './schemas.ts';
 
@@ -15,20 +15,22 @@ export function fillTemplate(template: string, vars: Record<string, string>): st
   return template.replace(/\{\{(\w+)\}\}/g, (m, key: string) => vars[key] ?? m);
 }
 
-/** criteria.md з підставленим містом ({{city}}). */
+/** criteria.md з підставленими містом ({{city}}) і бюджетом ({{budget}}). */
 // criteria.md — особистий файл (у .gitignore); якщо його ще не створили, береться приклад із репозиторію.
 const criteriaFile = () => (existsSync(new URL('criteria.md', ROOT)) ? 'criteria.md' : 'criteria.example.md');
-const criteria = (city: string) => fillTemplate(read(criteriaFile()).trim(), { city });
+const criteria = (city: string, budget: number) => fillTemplate(read(criteriaFile()).trim(), { city, budget: String(budget) });
 
 export interface PriceChange {
   from: number | null;
   to: number | null;
 }
 
-export function buildTextPrompt(l: Listing, priceChange?: PriceChange, city: string = DEFAULT_CITY.name): string {
+export function buildTextPrompt(l: Listing, priceChange?: PriceChange, city: string = DEFAULT_CITY.name, taste = '', budget = DEFAULT_BUDGET): string {
   return fillTemplate(read('prompts/text.md'), {
+    // Приклади з оцінок 👍/👎 (tasteExamples) — порожньо, доки оцінок мало
+    taste: taste ? `\n\n${fillTemplate(read('prompts/taste.md').trim(), { examples: taste })}` : '',
     city,
-    criteria: criteria(city),
+    criteria: criteria(city, budget),
     source: l.source,
     url: l.url,
     title: l.title,
@@ -48,8 +50,8 @@ type Log = (msg: string) => void;
 // заповнює must_have (перевірка кожної обов'язкової вимоги) перед вердиктом. Effort без роздумів на вартість
 // не впливає (заміри low/high/max однакові) — тому типово max; змінюється в налаштуваннях (resolveEfforts).
 
-export async function analyzeText(l: Listing, priceChange: PriceChange | undefined, city: string, model: string, effort: Effort, log?: Log): Promise<TextResult> {
-  const result = await askJson(buildTextPrompt(l, priceChange, city), TextResultSchema, {
+export async function analyzeText(l: Listing, priceChange: PriceChange | undefined, city: string, model: string, effort: Effort, log?: Log, taste = '', budget = DEFAULT_BUDGET): Promise<TextResult> {
+  const result = await askJson(buildTextPrompt(l, priceChange, city, taste, budget), TextResultSchema, {
     model, effort, thinking: false, timeoutMs: 180_000, tag: 'текст', log,
   });
   return enforceMustHave(result);
@@ -72,14 +74,14 @@ export function enforceMustHave(r: TextResult): TextResult {
 }
 
 /** Усі фото оголошення йдуть прямо в повідомленні (зменшені до 768 px), без інструментів — один хід. `effort` undefined — рівень обирає CLI. */
-export async function analyzePhotos(l: Listing, text: TextResult, photoDir: string, files: string[], model: string, effort: Effort | undefined, city: string, log?: Log): Promise<PhotoResult> {
+export async function analyzePhotos(l: Listing, text: TextResult, photoDir: string, files: string[], model: string, effort: Effort | undefined, city: string, log?: Log, budget = DEFAULT_BUDGET): Promise<PhotoResult> {
   const used = files.slice(0, MAX_PHOTOS);
   const prompt = fillTemplate(read('prompts/photos.md'), {
     city,
     photo_count: String(used.length),
     listing_summary: `${l.title}\n${text.summary_uk}`,
-    criteria: criteria(city),
+    criteria: criteria(city, budget),
   });
   const images = await Promise.all(used.map((f) => encodeForModel(join(photoDir, f))));
-  return askJson(prompt, PhotoResultSchema, { model, effort, images, timeoutMs: 600_000, tag: `фото (${used.length} шт.)`, log });
+  return askJson(prompt, PhotoResultSchema, { model, effort, images, thinking: false, timeoutMs: 600_000, tag: `фото (${used.length} шт.)`, log });
 }

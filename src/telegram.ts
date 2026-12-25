@@ -2,13 +2,22 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sleep } from './http.ts';
 import type { PhotoResult, TextResult } from './analyze/schemas.ts';
-import type { ListingRow } from './db.ts';
+import type { ListingRow, PricePoint } from './db.ts';
 
 const CAPTION_LIMIT = 1024;
+const MESSAGE_LIMIT = 4096;
 const NETWORK_RETRIES = 3;
+/** Скільки сумарно одне повідомлення чекає на паузи Telegram (429); довше — помилка, дошлемо наступного запуску. */
+const MAX_FLOOD_WAIT_MS = 15 * 60_000;
+
+/** Кнопки 👍/👎 під оголошенням: ключ `source:id` і короткий підпис, щоб було видно, що саме оцінюють. */
+export interface VoteTarget {
+  key: string;
+  label: string;
+}
 
 export interface Notifier {
-  sendListing(caption: string, photoPaths: string[]): Promise<void>;
+  sendListing(caption: string, photoPaths: string[], vote?: VoteTarget): Promise<void>;
   /** html: true — parse_mode HTML (текст має бути екранований через escapeHtml). */
   sendMessage(text: string, opts?: { html?: boolean }): Promise<void>;
 }
@@ -34,6 +43,34 @@ function priceLine(row: ListingRow, ex: TextResult['extracted']): string {
 
 type Extracted = TextResult['extracted'];
 const NA = 'не вказано';
+
+/** callback_data — до 64 байтів: `v:1:bazos:198257184` (1 — 👍, -1 — 👎). */
+export const voteKeyboard = (key: string, counts = { up: 0, down: 0 }) => ({
+  inline_keyboard: [
+    [
+      { text: `👍 Подобається${counts.up ? ` · ${counts.up}` : ''}`, callback_data: `v:1:${key}` },
+      { text: `👎 Не те${counts.down ? ` · ${counts.down}` : ''}`, callback_data: `v:-1:${key}` },
+    ],
+  ],
+});
+
+export function parseVote(data: string | undefined): { vote: 1 | -1; source: string; id: string } | null {
+  const m = data?.match(/^v:(1|-1):([\w-]+):([\w-]+)$/);
+  return m ? { vote: Number(m[1]) as 1 | -1, source: m[2], id: m[3] } : null;
+}
+
+/**
+ * «🔻 Ціна: 700 → 650 → 600 € за 21 дн.» — останні чотири ціни й час між першою та останньою з них; null — змін не було.
+ * 🔻 — подешевшало проти першої показаної, 🔺 — подорожчало.
+ */
+export function priceTrail(history: PricePoint[] = []): string | null {
+  if (history.length < 2) return null;
+  const shown = history.slice(-4);
+  const [first, last] = [shown[0], shown.at(-1)!];
+  const days = Math.round((Date.parse(last.at) - Date.parse(first.at)) / 86_400_000);
+  const icon = last.price < first.price ? '🔻' : last.price > first.price ? '🔺' : '↔️';
+  return `${icon} Ціна: ${history.length > shown.length ? '… → ' : ''}${shown.map((p) => p.price).join(' → ')} €${days > 0 ? ` за ${days} дн.` : ''}`;
+}
 
 /** true / false / null з того, що повернула модель (буває рядок замість boolean). */
 const bool = (v: unknown): boolean | null => {
@@ -63,15 +100,18 @@ const yesNoSeen = (ex: Extracted, seen: Seen, key: SeenKey) => (seenOnly(ex, see
 
 /** Посудомийка згадана в тексті або видна на фото. */
 export const hasDishwasher = (ex: Extracted, seen?: Seen): boolean => has(ex, seen, 'dishwasher');
+/** Модель побачила в заголовку чи тексті, що квартира зарезервована; у старих записах поля немає. */
+export const isReserved = (ex: Extracted): boolean => bool(ex.reserved) === true;
+const RESERVED = '🔒 зарезервовано';
 /** Підлогове опалення згадане в тексті. */
 export const hasFloorHeating = (ex: Extracted): boolean => bool(ex.floor_heating) === true;
 
 /**
  * Структурований блок фактів для підпису. Основні пункти показуються завжди («не вказано», якщо в тексті немає;
  * посудомийка, пральна, кондиціонер і балкон — «є (на фото)», якщо текст мовчить, а на фото видно),
- * другорядні (тварини, заїзд, хто здає) — лише коли відомі.
+ * другорядні (тварини, хто здає, історія ціни) — лише коли відомі.
  */
-export function factLines(row: ListingRow, ex: Extracted, seen?: Seen): string[] {
+export function factLines(row: ListingRow, ex: Extracted, seen?: Seen, history?: PricePoint[]): string[] {
   const rooms = num(ex.rooms);
   const area = num(ex.area_m2);
   const title = [rooms !== null ? `${rooms}-кімн.` : short(row.title, 60), area !== null ? `${area} м²` : null, str(ex.district_or_street, 70)]
@@ -82,9 +122,6 @@ export function factLines(row: ListingRow, ex: Extracted, seen?: Seen): string[]
   const elevator = bool(ex.elevator);
   const floorLine = [floor ?? NA, elevator === true ? 'ліфт є' : elevator === false ? 'без ліфта' : null].filter(Boolean).join(', ');
   const furnished = str(ex.furnished);
-  const moveIn = [str(ex.available_from, 30), str(ex.min_term, 30) && `термін: ${str(ex.min_term, 30)}`]
-    .filter(Boolean)
-    .join(' · ');
   const pets = str(ex.pets);
   const landlord = str(ex.landlord_type);
   // «16.10. 2026» з bazos → «16.10.2026»
@@ -92,10 +129,13 @@ export function factLines(row: ListingRow, ex: Extracted, seen?: Seen): string[]
 
   return [
     `📍 ${row.city}`,
+    isReserved(ex) ? RESERVED : null,
     `🏠 ${title}`,
     posted ? `🗓 На сайті з ${posted}` : null,
     `💶 ${priceLine(row, ex)}`,
+    priceTrail(history),
     `💰 Застава: ${deposit !== null ? `${deposit} €` : NA}`,
+    `📅 Заїзд: ${str(ex.available_from, 30) ?? NA} · термін: ${str(ex.min_term, 30) ?? NA}`,
     `🔥 Опалення: ${str(ex.heating) ?? NA}`,
     `♨️ Підлогове опалення: ${yesNo(ex.floor_heating)}`,
     `🍽 Посудомийка: ${yesNoSeen(ex, seen, 'dishwasher')}`,
@@ -106,19 +146,23 @@ export function factLines(row: ListingRow, ex: Extracted, seen?: Seen): string[]
     `🏢 Поверх: ${floorLine}`,
     `🚗 Паркування: ${str(ex.parking) ?? NA}`,
     pets ? `🐾 Тварини: ${pets}` : null,
-    moveIn ? `📅 Заїзд: ${moveIn}` : null,
     landlord ? `👤 Здає: ${LANDLORD[landlord] ?? landlord}` : null,
   ].filter((l): l is string => l !== null);
 }
 
-export function buildCaption(row: ListingRow, text: TextResult, photo: PhotoResult): string {
-  const facts = factLines(row, text.extracted, photo.seen).join('\n');
+/** Окремим рядком, а не серед мінусів: їх показуємо лише три, і попередження могло б не вміститись. */
+const aiPhotosLine = (p: PhotoResult): string | null =>
+  p.ai_photos === 'yes' ? '🤖 Фото: схоже, згенеровані або домальовані ШІ' : p.ai_photos === 'maybe' ? '🤖 Фото: можливо, оброблені ШІ' : null;
+
+export function buildCaption(row: ListingRow, text: TextResult, photo: PhotoResult, history?: PricePoint[]): string {
+  const facts = [...factLines(row, text.extracted, photo.seen, history), aiPhotosLine(photo)].filter(Boolean).join('\n');
 
   const pros = text.reasons.slice(0, 3).map((r) => short(r, 90));
   const cons = [...text.red_flags, ...photo.red_flags].slice(0, 3).map((r) => short(r, 90));
 
   let scores = `⭐ Текст ${text.score}/10 · Фото ${photo.score}/10`;
-  if (row.price_changed && row.price_prev !== null && row.price !== null && row.price < row.price_prev) {
+  // Є історія — зміна ціни вже показана в блоці фактів
+  if (!priceTrail(history) && row.price_changed && row.price_prev !== null && row.price !== null && row.price < row.price_prev) {
     scores += ` · 🔻 ${row.price_prev} → ${row.price} €`;
   }
 
@@ -150,10 +194,28 @@ export function pickPhotos(dir: string, files: string[], best: number[] | undefi
 }
 
 export class TelegramNotifier implements Notifier {
+  /** Усі виклики — по одному: альбоми, надіслані одночасно, разом впираються в ліміт і витрачають спроби. */
+  private queue: Promise<unknown> = Promise.resolve();
+  /** До якого часу Telegram просив нічого не слати (retry_after) — спільно для всієї черги. */
+  private pausedUntil = 0;
+
   constructor(private token: string, private chatId: string) {}
 
-  private async call(method: string, body: FormData | Record<string, unknown>): Promise<void> {
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(task);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async send(method: string, body: FormData | Record<string, unknown>): Promise<unknown> {
+    let flooded = 0;
     for (let attempt = 1; ; attempt++) {
+      const pause = this.pausedUntil - Date.now();
+      if (pause > 0) {
+        flooded += pause;
+        if (flooded > MAX_FLOOD_WAIT_MS) throw new Error(`Telegram ${method}: 429, просить зачекати ще ${Math.ceil(pause / 1000)} с`);
+        await sleep(pause);
+      }
       const isForm = body instanceof FormData;
       let res: Response;
       try {
@@ -171,10 +233,12 @@ export class TelegramNotifier implements Notifier {
         }
         throw err;
       }
-      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string; parameters?: { retry_after?: number } };
-      if (json.ok) return;
-      if (res.status === 429 && attempt < 3) {
-        await sleep(((json.parameters?.retry_after ?? 5) + 1) * 1000);
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; result?: unknown; description?: string; parameters?: { retry_after?: number } };
+      if (json.ok) return json.result;
+      if (res.status === 429) {
+        // Не вина повідомлення: спробу не рахуємо, пауза діє і для наступних у черзі
+        this.pausedUntil = Date.now() + ((json.parameters?.retry_after ?? 5) + 1) * 1000;
+        attempt--;
         continue;
       }
       if (res.status >= 500 && attempt < NETWORK_RETRIES) {
@@ -185,7 +249,7 @@ export class TelegramNotifier implements Notifier {
     }
   }
 
-  async sendListing(caption: string, photoPaths: string[]) {
+  async sendListing(caption: string, photoPaths: string[], vote?: VoteTarget) {
     const form = new FormData();
     form.append('chat_id', this.chatId);
     const media = photoPaths.map((p, i) => {
@@ -193,20 +257,39 @@ export class TelegramNotifier implements Notifier {
       return { type: 'photo', media: `attach://p${i}`, ...(i === 0 ? { caption } : {}) };
     });
     form.append('media', JSON.stringify(media));
-    await this.call('sendMediaGroup', form);
+    // Альбом і його кнопки — одне завдання черги: інакше між ними встали б альбоми інших оголошень
+    await this.enqueue(async () => {
+      const album = (await this.send('sendMediaGroup', form)) as { message_id?: number }[] | undefined;
+      if (vote && Buffer.byteLength(`v:-1:${vote.key}`) <= 64) await this.sendButtons(vote, album?.[0]?.message_id);
+    });
+  }
+
+  private async sendButtons(vote: VoteTarget, replyTo: number | undefined) {
+    // Альбом кнопок мати не може — вони в короткій відповіді на нього. Оголошення вже доставлене, тож збій тут не помилка:
+    // інакше наступний запуск надіслав би альбом удруге
+    try {
+      await this.send('sendMessage', {
+        chat_id: this.chatId, text: vote.label, disable_notification: true, reply_markup: voteKeyboard(vote.key),
+        ...(replyTo ? { reply_parameters: { message_id: replyTo } } : {}),
+      });
+    } catch (err) {
+      console.warn(`кнопки 👍/👎 для ${vote.key} не надіслано: ${(err as Error).message}`);
+    }
   }
 
   async sendMessage(text: string, opts: { html?: boolean } = {}) {
-    await this.call('sendMessage', {
-      chat_id: this.chatId, text, disable_web_page_preview: true, ...(opts.html ? { parse_mode: 'HTML' } : {}),
-    });
+    await this.enqueue(() =>
+      this.send('sendMessage', {
+        chat_id: this.chatId, text, disable_web_page_preview: true, ...(opts.html ? { parse_mode: 'HTML' } : {}),
+      }),
+    );
   }
 }
 
 /** --dry-run: усе в консоль. */
 export class ConsoleNotifier implements Notifier {
-  async sendListing(caption: string, photoPaths: string[]) {
-    console.log(`\n──── [dry-run] Telegram ────\n${caption}\nФото: ${photoPaths.join(', ')}\n────────────────────────────\n`);
+  async sendListing(caption: string, photoPaths: string[], vote?: VoteTarget) {
+    console.log(`\n──── [dry-run] Telegram ────\n${caption}\nФото: ${photoPaths.join(', ')}\n${vote ? `[👍 | 👎] ${vote.label}\n` : ''}────────────────────────────\n`);
   }
   async sendMessage(text: string, _opts?: { html?: boolean }) {
     console.log(`\n──── [dry-run] Telegram ────\n${text}\n────────────────────────────\n`);
@@ -217,6 +300,7 @@ export interface RankedListing {
   row: ListingRow;
   text: TextResult;
   photo: PhotoResult;
+  history?: PricePoint[];
 }
 
 /** Відповідність вимогам без ціни; для старих записів без fit_score — звичайна оцінка тексту. */
@@ -232,64 +316,136 @@ export const topScore = ({ text, photo }: RankedListing) =>
   fit(text) + photo.score + (hasDishwasher(text.extracted, photo.seen) ? DISHWASHER_BONUS : 0) +
   (hasFloorHeating(text.extracted) ? FLOOR_HEATING_BONUS : 0);
 
+/** Зарезервовані — після всіх вільних, незалежно від балів. */
 export function rankTop(items: RankedListing[], n: number): RankedListing[] {
   return [...items]
-    .sort((a, b) => topScore(b) - topScore(a) || b.photo.score - a.photo.score || b.text.score - a.text.score)
+    .sort((a, b) => Number(isReserved(a.text.extracted)) - Number(isReserved(b.text.extracted)) || topScore(b) - topScore(a) || b.photo.score - a.photo.score || b.text.score - a.text.score)
     .slice(0, n);
 }
 
 export const escapeHtml = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-/** Ціна за місяць коротко: «690 €», «550 € + енергії ?». */
-function monthlyPrice(row: ListingRow, ex: Extracted): string {
+function monthlySums(row: ListingRow, ex: Extracted) {
   const rent = num(ex.rent_eur) ?? row.price;
   const energies = num(ex.energies_eur);
-  const total = num(ex.total_monthly_eur) ?? (rent !== null && energies !== null ? rent + energies : null);
+  return { rent, total: num(ex.total_monthly_eur) ?? (rent !== null && energies !== null ? rent + energies : null) };
+}
+
+/** Чи вкладається в межу топу та сума, яку в ньому показано: з енергіями, якщо відома, інакше оренда. Ціни немає — так. */
+export const withinPrice = ({ row, text }: Pick<RankedListing, 'row' | 'text'>, max: number): boolean => {
+  const { rent, total } = monthlySums(row, text.extracted);
+  return (total ?? rent ?? 0) <= max;
+};
+
+/** Ціна за місяць коротко: «690 €», «550 € + енергії ?». */
+function monthlyPrice(row: ListingRow, ex: Extracted): string {
+  const { rent, total } = monthlySums(row, ex);
   if (total !== null) return `${total} €`;
   if (rent !== null) return `${rent} € + енергії ?`;
   return row.price_text || 'ціна ?';
 }
 
+const roomsTitle = (row: ListingRow, ex: Extracted) => {
+  const rooms = num(ex.rooms);
+  const area = num(ex.area_m2);
+  return [rooms !== null ? `${rooms}-кімн.` : short(row.title, 50), area !== null ? `${Math.round(area)} м²` : null, str(ex.district_or_street, 35)]
+    .filter(Boolean)
+    .join(' · ');
+};
+
+const plain = (s: string) => s.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '');
+/**
+ * Лише для топу: схоже, та сама квартира на іншому сайті — однакові ціна, кімнати, площа й вулиця (тексти можуть різнитись).
+ * Чогось не вказано → ні. На аналіз і окремі повідомлення не впливає (там — лише безсумнівні дублікати, dedup.ts).
+ */
+export function looksSameFlat(a: Pick<RankedListing, 'row' | 'text'>, b: Pick<RankedListing, 'row' | 'text'>): boolean {
+  const key = ({ row, text: { extracted: ex } }: typeof a) => [row.price, num(ex.rooms), num(ex.area_m2), plain(str(ex.district_or_street) ?? '') || null];
+  const kb = key(b);
+  return a.row.source !== b.row.source && key(a).every((v, i) => v !== null && v === kb[i]);
+}
+
+/** Підпис до кнопок 👍/👎: «2-кімн. · 50 м² · Terasa · 700 €». */
+export const voteTarget = ({ row, text }: Pick<RankedListing, 'row' | 'text'>): VoteTarget => ({
+  key: topKey(row),
+  label: `${roomsTitle(row, text.extracted)} · ${monthlyPrice(row, text.extracted)}`,
+});
+
+/** Довжина для ліміту Telegram: теги не рахуються. */
+export const visibleLength = (html: string) => html.replace(/<[^>]+>/g, '').length;
+export const fitsMessage = (html: string) => visibleLength(html) <= MESSAGE_LIMIT;
+
+/** Довге HTML-повідомлення → частини в межах ліміту; ділиться між записами (порожній рядок), тож теги не рвуться. */
+export function splitMessage(html: string): string[] {
+  const parts: string[] = [];
+  for (const block of html ? html.split('\n\n') : []) {
+    const joined = parts.length ? `${parts.at(-1)}\n\n${block}` : block;
+    if (parts.length && fitsMessage(joined)) parts[parts.length - 1] = joined;
+    else parts.push(block);
+  }
+  return parts;
+}
+
 const TOP_LEGEND = '♨️ підлогове · 🍽 посудомийка · 🧺 пральна · 🌿 балкон · 🚗 паркування · ⭐ вимоги/фото · NEW — вперше в топі';
+
+/** Один рядок топу чи списку: посилання в заголовку, під ним ціна, меблі, значки й оцінки, далі заїзд і застава. */
+function listEntry({ row, text, photo, history }: RankedListing, n: number, isNew = false): string {
+  const ex = text.extracted;
+  const trail = priceTrail(history);
+  const cheaper = !trail && row.price_changed && row.price_prev !== null && row.price !== null && row.price < row.price_prev;
+  const furnished = str(ex.furnished);
+  const icons = [
+    hasFloorHeating(ex) ? '♨️' : null,
+    hasDishwasher(ex, photo.seen) ? '🍽' : null,
+    has(ex, photo.seen, 'washing_machine') ? '🧺' : null,
+    has(ex, photo.seen, 'balcony') ? '🌿' : null,
+    str(ex.parking) ? '🚗' : null,
+  ].filter(Boolean).join('');
+  const details = [
+    isReserved(ex) ? RESERVED : null,
+    `<b>${escapeHtml(monthlyPrice(row, ex))}</b>${cheaper ? ` 🔻 було ${row.price_prev} €` : ''}`,
+    `🛋 ${furnished ? (FURNISHED[furnished] ?? escapeHtml(furnished)) : 'меблі ?'}`,
+    icons || null,
+    `⭐ ${fit(text)}/${photo.score}`,
+    photo.ai_photos === 'yes' ? '🤖 фото ШІ' : photo.ai_photos === 'maybe' ? '🤖 фото ШІ?' : null,
+  ].filter(Boolean).join(' · ');
+  const from = str(ex.available_from, 25);
+  const deposit = num(ex.deposit_eur);
+  const terms = `📅 ${from ? escapeHtml(from) : 'заїзд ?'} · 💰 застава ${deposit !== null ? `${deposit} €` : '?'}${trail ? ` · ${trail.replace('Ціна: ', '')}` : ''}`;
+  return `${n}. ${isNew ? '<b>NEW</b> ' : ''}<a href="${escapeHtml(row.url)}">${escapeHtml(roomsTitle(row, ex))}</a> · ${escapeHtml(row.source)}\n      ${details}\n      ${terms}`;
+}
+
+/**
+ * Підхожі з невисокою оцінкою тексту — списком замість окремих повідомлень. Ділиться на повідомлення в межах ліміту;
+ * `items` кожного — щоб позначити надісланими лише те, що справді пішло.
+ */
+export function formatWeakList(items: RankedListing[], min: number, city: string): { html: string; items: RankedListing[] }[] {
+  const title = `📋 <b>Теж підходять · ${escapeHtml(city)}</b> (оцінка тексту нижче ${min})`;
+  const messages: { html: string; items: RankedListing[] }[] = [];
+  for (const item of items) {
+    const last = messages.at(-1);
+    const entry = listEntry(item, (last?.items.length ?? 0) + 1);
+    if (last && fitsMessage(`${last.html}\n\n${entry}`)) {
+      last.html += `\n\n${entry}`;
+      last.items.push(item);
+    } else {
+      messages.push({ html: `${title}\n\n${listEntry(item, 1)}`, items: [item] });
+    }
+  }
+  return messages;
+}
 
 /**
  * Топ у HTML (надсилати з html: true): заголовок — посилання, під ним ціна, меблі, значки наявного і оцінки.
  * seenIds — ключі `source:id` усіх, хто вже колись був у надісланому топі; кого там немає — NEW на початку рядка
  * (лише при першій появі в топі; не задано — без позначок).
- * opts.site — назва сайту в заголовку (топ окремо для кожного джерела); opts.legend: false — без рядка-легенди
- * (у другому й наступних топах, щоб не повторювати).
+ * Топ спільний для всіх сайтів; назва сайту — у рядку кожної квартири.
  */
 export const topKey = (row: ListingRow) => `${row.source}:${row.id}`;
-export function formatTop(items: RankedListing[], seenIds?: Set<string>, opts: { city?: string; site?: string; legend?: boolean } = {}): string {
+export function formatTop(items: RankedListing[], seenIds?: Set<string>, opts: { city?: string; priceMax?: number } = {}): string {
   if (items.length === 0) return '';
-  const entries = items.map((item, i) => {
-    const { row, text, photo } = item;
-    const ex = text.extracted;
-    const rooms = num(ex.rooms);
-    const area = num(ex.area_m2);
-    const title = [rooms !== null ? `${rooms}-кімн.` : short(row.title, 50), area !== null ? `${Math.round(area)} м²` : null, str(ex.district_or_street, 35)]
-      .filter(Boolean)
-      .join(' · ');
-    const isNew = seenIds !== undefined && !seenIds.has(topKey(row));
-    const cheaper = row.price_changed && row.price_prev !== null && row.price !== null && row.price < row.price_prev;
-    const furnished = str(ex.furnished);
-    const icons = [
-      hasFloorHeating(ex) ? '♨️' : null,
-      hasDishwasher(ex, photo.seen) ? '🍽' : null,
-      has(ex, photo.seen, 'washing_machine') ? '🧺' : null,
-      has(ex, photo.seen, 'balcony') ? '🌿' : null,
-      str(ex.parking) ? '🚗' : null,
-    ].filter(Boolean).join('');
-    const details = [
-      `<b>${escapeHtml(monthlyPrice(row, ex))}</b>${cheaper ? ` 🔻 було ${row.price_prev} €` : ''}`,
-      `🛋 ${furnished ? (FURNISHED[furnished] ?? escapeHtml(furnished)) : 'меблі ?'}`,
-      icons || null,
-      `⭐ ${fit(text)}/${photo.score}`,
-    ].filter(Boolean).join(' · ');
-    return `${i + 1}. ${isNew ? '<b>NEW</b> ' : ''}<a href="${escapeHtml(row.url)}">${escapeHtml(title)}</a>\n      ${details}`;
-  });
-  const site = [opts.city, opts.site].filter(Boolean).map((p) => ` · ${escapeHtml(p!)}`).join('');
-  const legend = opts.legend === false ? '' : `\n<i>${TOP_LEGEND}</i>`;
-  return `🏆 <b>Топ-${items.length} зараз${site}</b> (за вимогами і фото, без ціни)${legend}\n\n${entries.join('\n\n')}`;
+  const entries = items.map((item, i) => listEntry(item, i + 1, seenIds !== undefined && !seenIds.has(topKey(item.row))));
+  const upTo = opts.priceMax !== undefined && Number.isFinite(opts.priceMax) ? `до ${opts.priceMax} €` : undefined;
+  const scope = [opts.city, upTo].filter(Boolean).map((p) => ` · ${escapeHtml(p!)}`).join('');
+  return `🏆 <b>Топ-${items.length} зараз${scope}</b> (за вимогами і фото, без ціни)\n<i>${TOP_LEGEND}</i>\n\n${entries.join('\n\n')}`;
 }

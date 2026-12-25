@@ -3,7 +3,7 @@ Evaluate the listing below against my requirements. The listing is in Slovak —
 
 # My requirements
 
-{{criteria}}
+{{criteria}}{{taste}}
 
 # Listing
 
@@ -52,12 +52,18 @@ Description:
   Only underfloor heating counts; NOT: "plávajúca podlaha" (floating floor), wall heating (stenové vykurovanie),
   generic or electric heating (kúrenie, elektrické kúrenie, "vrátane kúrenia") — those are `null`.
   `washing_machine` (práčka), `balcony` (balkón, loggia, terasa) — the same rule: `true` / `false` / `null`.
+  `reserved`: `true` if the title or the text says this apartment is currently reserved (e.g. "REZERVOVANÉ", "Rezervovaný"),
+  `false` only if the text explicitly says it is not reserved, otherwise `null`. A reservation fee / deposit
+  (rezervačný poplatok, rezervačná zmluva) or a reserved parking space is not a reservation → `null`.
+  It is shown to me separately: it must not affect `must_have`, `verdict`, `score` or `fit_score`, and don't add it to `red_flags`.
   `parking` — short: e.g. "власне місце", "гараж", "на вулиці", "за доплату 50 €"; `null` if not mentioned.
   `furnished`: "no" only if the text clearly says the apartment is unfurnished (nezariadený, bez nábytku) or that it has only
   a kitchen unit / appliances / built-in wardrobes; "partly" — some furniture, or the landlord offers to furnish it;
   `null` if not mentioned or unclear.
   `heating` — short, 2–5 words (e.g. "газовий котел", "центральне", "електричне, підлогове"); `null` if the type is not stated.
-  `floor` — "3/8" (floor / total floors) or "3" if the total is unknown.
+  `floor` — "3/8" (floor / total floors) or "3" if the total is unknown. Digits only, no words
+  ("1. poschodie" → "1"). Copy the number exactly as the listing states it:
+  even if the requirements count floors differently, convert only when judging, never in this field.
   `district_or_street` — keep the original Slovak spelling (e.g. "Starý Juh", "Levočská").
 - `summary_uk` — 2–3 sentences: what kind of apartment it is, where, the total monthly cost, the main caveat.
 
@@ -82,7 +88,7 @@ Return ONLY the JSON object, with no explanations and no markdown:
     "rooms": number | null, "area_m2": number | null, "rent_eur": number | null, "energies_eur": number | null,
     "total_monthly_eur": number | null, "deposit_eur": number | null, "heating": string | null,
     "air_conditioning": boolean | null, "dishwasher": boolean | null, "floor_heating": boolean | null,
-    "washing_machine": boolean | null, "balcony": boolean | null, "parking": string | null,
+    "washing_machine": boolean | null, "balcony": boolean | null, "parking": string | null, "reserved": boolean | null,
     "furnished": "yes" | "partly" | "no" | null,
     "district_or_street": string | null, "floor": string | null, "elevator": boolean | null,
     "pets": string | null, "available_from": string | null, "min_term": string | null,

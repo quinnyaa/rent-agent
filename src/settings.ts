@@ -110,6 +110,18 @@ export function resolveModels(
   };
 }
 
+/**
+ * `SONNET_MODEL_ID` у settings.env — точна версія, на яку вказує аліас `sonnet` (напр. claude-sonnet-5-6): дочірній
+ * `claude` отримує її в ANTHROPIC_DEFAULT_SONNET_MODEL. Типово не задано — версію обирає CLI.
+ */
+export function resolveSonnetId(file: Record<string, string>, warn: (msg: string) => void = console.warn): string | undefined {
+  const id = file.SONNET_MODEL_ID?.trim();
+  if (!id) return undefined;
+  if (/^claude-[a-z0-9.-]+$/i.test(id)) return id;
+  warn(`settings.env SONNET_MODEL_ID=${JSON.stringify(id)} — очікується повний ID на зразок claude-sonnet-5-6; ігнорую`);
+  return undefined;
+}
+
 export interface EffortChoice {
   text: Effort;
   /** undefined — не передавати `--effort`, рівень обирає CLI. */
@@ -171,4 +183,23 @@ export function resolveCityKey(
     DEFAULT_CITY.key,
     warn,
   );
+}
+
+/** Межа ціни в критеріях і топі, доки бюджет міста не задано (пошук тоді — за фільтром міста в cities.ts). */
+export const DEFAULT_BUDGET = 800;
+export const BUDGET_MIN = 100;
+export const BUDGET_MAX = 10_000;
+
+/** Ключ бюджету в settings.env: BUDGET_POPRAD, BUDGET_KOSICE… — у кожного міста свій. */
+export const budgetKey = (cityKey: string) => `BUDGET_${cityKey.toUpperCase()}`;
+
+/** Бюджет «до», € за місяць, для міста (плагін, `schedule.sh budget`). Не задано або сміття (з попередженням) → undefined. */
+export function resolveBudget(cityKey: string, file: Record<string, string>, warn: (msg: string) => void = console.warn): number | undefined {
+  const key = budgetKey(cityKey);
+  const raw = file[key]?.trim();
+  if (!raw) return undefined;
+  const n = Number(raw);
+  if (/^\d+$/.test(raw) && n >= BUDGET_MIN && n <= BUDGET_MAX) return n;
+  warn(`settings.env ${key}=${JSON.stringify(raw)} — очікується ціле число від ${BUDGET_MIN} до ${BUDGET_MAX}; ігнорую`);
+  return undefined;
 }

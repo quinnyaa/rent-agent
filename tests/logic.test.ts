@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Db, type ListingRow } from '../src/db.ts';
 import type { ListingSummary } from '../src/sources/types.ts';
-import { buildCaption, DISHWASHER_BONUS, formatTop, pickPhotos, rankTop, topScore } from '../src/telegram.ts';
+import { buildCaption, DISHWASHER_BONUS, formatTop, splitMessage, fitsMessage, pickPhotos, priceTrail, rankTop, topScore } from '../src/telegram.ts';
 import { AUTO_SYNC_INTERVAL_MS, syncDue, syncGone, syncLine } from '../src/sync.ts';
 import { duplicateNote, findTwin, isDuplicateNote, MIN_FINGERPRINT, textFingerprint, twinOutcome } from '../src/dedup.ts';
 
@@ -53,7 +53,7 @@ describe('buildCaption', () => {
   it('формує підпис у потрібному форматі', () => {
     const c = buildCaption(row, text, photo);
     expect(c.startsWith(`📍 ${row.city}\n🏠 `)).toBe(true);
-    expect(formatTop([{ row, text, photo }], undefined, { city: 'Košice', site: 'bazos' })).toContain('Топ-1 зараз · Košice · bazos');
+    expect(formatTop([{ row, text, photo }], undefined, { city: 'Košice' })).toContain('Топ-1 зараз · Košice');
     expect(c).toContain('🏠 2-кімн. · 50 м² · Starý Juh\n💶 550 € + 140 € = 690 €\n💰 Застава: 1100 €');
     expect(c).toContain('🔥 Опалення: газовий котел');
     expect(c).toContain('🍽 Посудомийка: не вказано');
@@ -70,7 +70,8 @@ describe('buildCaption', () => {
     const c = buildCaption(row, t, photo);
     expect(c).toContain('🔥 Опалення: не вказано');
     expect(c).not.toContain('🐾');
-    expect(c).not.toContain('📅');
+    // Заїзд, термін і заставу користувач хоче бачити завжди
+    expect(c).toContain('📅 Заїзд: не вказано · термін: не вказано');
     expect(c).not.toContain('👤');
   });
   it('при довгих текстах факти лишаються', () => {
@@ -256,6 +257,7 @@ describe('Db', () => {
     old.close();
     const db = new Db(path);
     expect(db.get('bazos', '1')!.city).toBe('Poprad');
+    expect(db.get('bazos', '1')!.photo_retry).toBe(0);
     db.close();
     new Db(path).close(); // повторне відкриття не падає
   });
@@ -286,8 +288,8 @@ describe('топ', () => {
     const msg = formatTop(rankTop([item('a', 7, 7), item('b', 6, 8, 8)], 7), new Set(['bazos:a']));
     expect(formatTop([item('a', 7, 7)]).split('\n\n')[1]).not.toContain('NEW');
     expect(msg).toMatch(/^🏆 <b>Топ-2 зараз<\/b>/);
-    expect(msg).toContain('1. <b>NEW</b> <a href="https://x/b">2-кімн. · 50 м² · Starý Juh</a>\n      <b>690 €</b> 🔻 було 600 € · 🛋 повністю · ⭐ 8/8');
-    expect(msg).toContain('2. <a href="https://x/a">2-кімн. · 50 м² · Starý Juh</a>\n');
+    expect(msg).toContain('1. <b>NEW</b> <a href="https://x/b">2-кімн. · 50 м² · Starý Juh</a> · bazos\n      <b>690 €</b> 🔻 було 600 € · 🛋 повністю · ⭐ 8/8');
+    expect(msg).toContain('2. <a href="https://x/a">2-кімн. · 50 м² · Starý Juh</a> · bazos\n');
     expect(formatTop([])).toBe('');
   });
 
@@ -407,18 +409,25 @@ describe('дублікати між сайтами', () => {
     expect(n.text_result_json).toBe(candidates[0].text_result_json);
     expect(n.photo_result_json).toBe(candidates[0].photo_result_json);
     expect(db.unsentMatches('Poprad')).toEqual([]); // окремо не надсилається
-    expect(db.activeMatches('2000-01-01', 'Poprad').map((r) => r.id)).toContain('n'); // але є в топі свого сайту
+    expect(db.activeMatches('2000-01-01', 'Poprad').map((r) => r.id)).toContain('n'); // але є серед кандидатів у топ
     db.close();
   });
 });
 
-describe('топ окремо для кожного сайту', () => {
-  it('назва сайту в заголовку, легенда лише там, де не вимкнена', () => {
-    const first = formatTop([{ row, text, photo }], undefined, { site: 'bazos' });
-    const second = formatTop([{ row: { ...row, source: 'nehnutelnosti' }, text, photo }], undefined, { site: 'nehnutelnosti', legend: false });
-    expect(first).toMatch(/^🏆 <b>Топ-1 зараз · bazos<\/b> \(за вимогами і фото, без ціни\)\n<i>/);
-    expect(second).toMatch(/^🏆 <b>Топ-1 зараз · nehnutelnosti<\/b> \(за вимогами і фото, без ціни\)\n\n1\. /);
-    expect(second).not.toContain('<i>');
+describe('спільний топ', () => {
+  it('сайт — у рядку кожної квартири, а не в заголовку', () => {
+    const msg = formatTop([{ row, text, photo }, { row: { ...row, source: 'nehnutelnosti' }, text, photo }], undefined, { city: 'Košice' });
+    expect(msg).toMatch(/^🏆 <b>Топ-2 зараз · Košice<\/b> \(за вимогами і фото, без ціни\)\n<i>/);
+    expect(msg).toMatch(/1\. .*<\/a> · bazos\n/);
+    expect(msg).toMatch(/2\. .*<\/a> · nehnutelnosti\n/);
+  });
+  it('задовгий топ ділиться між квартирами, нічого не губиться', () => {
+    const msg = Array.from({ length: 12 }, (_, i) => `${i} ${'x'.repeat(500)}`).join('\n\n');
+    const parts = splitMessage(msg);
+    expect(parts.length).toBeGreaterThan(1);
+    expect(parts.every(fitsMessage)).toBe(true);
+    expect(parts.join('\n\n')).toBe(msg);
+    expect(splitMessage('')).toEqual([]);
   });
 });
 
@@ -439,5 +448,83 @@ describe('щодобова автозвірка (syncDue)', () => {
     expect(syncDue(last('2026-12-07T11:00:00Z'), now)).toBe(false);
     expect(syncDue(last('2026-12-06T12:00:00Z'), now)).toBe(true);
     expect(syncDue(last('2026-12-01T00:00:00Z'), now)).toBe(true);
+  });
+});
+
+describe('зарезервовані (баг 7)', () => {
+  const reserved = { ...text, extracted: { ...text.extracted, reserved: true } };
+  it('старі записи без поля валідні й без позначки', () => {
+    expect(TextResultSchema.safeParse(text).success).toBe(true);
+    expect(buildCaption(row, text, photo)).not.toContain('🔒');
+    expect(formatTop([{ row, text, photo }]).split('\n\n')[1]).not.toContain('🔒');
+  });
+  it('поле reserved доживає до результату схеми і не змінює вердикт', () => {
+    const parsed = TextResultSchema.parse(reserved);
+    expect(parsed.extracted.reserved).toBe(true);
+    expect(enforceMustHave(parsed).verdict).toBe('yes');
+  });
+  it('позначка в підписі (навіть за довгих текстів) і в топі', () => {
+    const long = { ...reserved, summary_uk: 'x'.repeat(900), reasons: Array(5).fill('y'.repeat(300)) };
+    const c = buildCaption(row, long, photo);
+    expect(c).toContain('🔒 зарезервовано');
+    expect(c.length).toBeLessThanOrEqual(1024);
+    expect(formatTop([{ row, text: reserved, photo }]).split('\n\n')[1]).toContain('🔒 зарезервовано');
+  });
+  it('у топі нижче за всі вільні, навіть зі значно вищим балом', () => {
+    const best = { row: { ...row, id: 'r' }, text: { ...reserved, score: 10 }, photo: { ...photo, score: 10 } };
+    const worst = { row: { ...row, id: 'w' }, text: { ...text, score: 3 }, photo: { ...photo, score: 5 } };
+    expect(rankTop([best, worst], 2).map((t) => t.row.id)).toEqual(['w', 'r']);
+    expect(rankTop([best, worst], 1).map((t) => t.row.id)).toEqual(['w']);
+  });
+  it('промпт просить поле reserved', () => {
+    const p = buildTextPrompt({ source: 'bazos', id: '1', url: 'u', title: 'T', price: 1, priceText: '1 €', location: '', date: null, description: 'O', photoUrls: [] });
+    expect(p).toContain('"reserved": boolean | null');
+  });
+});
+
+describe('заїзд, застава й історія цін у повідомленнях', () => {
+  const day = 86_400_000;
+  const at = (d: number) => new Date(Date.UTC(2026, 11, 1) + d * day).toISOString();
+  it('підпис і топ показують заїзд, термін і заставу', () => {
+    expect(buildCaption(row, text, photo)).toContain('📅 Заїзд: 1.12.2026 · термін: не вказано');
+    expect(formatTop([{ row, text, photo }])).toContain('📅 1.12.2026 · 💰 застава 1100 €');
+    const none = { ...text, extracted: { ...text.extracted, available_from: null, deposit_eur: null } };
+    expect(formatTop([{ row, text: none, photo }])).toContain('📅 заїзд ? · 💰 застава ?');
+  });
+  it('історія: останні 4 ціни й період; 🔻 лише якщо подешевшало', () => {
+    const h = [800, 750, 700, 650, 600].map((price, i) => ({ price, at: at(i * 7) }));
+    expect(priceTrail(h)).toBe('🔻 Ціна: … → 750 → 700 → 650 → 600 € за 21 дн.');
+    expect(priceTrail([{ price: 600, at: at(0) }, { price: 650, at: at(0) }])).toBe('🔺 Ціна: 600 → 650 €');
+    expect(priceTrail(h.slice(0, 1))).toBeNull();
+    const c = buildCaption(row, text, photo, h);
+    expect(c).toContain('→ 600 € за 21 дн.');
+    expect(c.match(/🔻/g)).toHaveLength(1);
+  });
+  it('усе разом із довгими значеннями — у межах 1024', () => {
+    const ex = { ...text.extracted, reserved: true, heating: 'x'.repeat(80), parking: 'x'.repeat(80), pets: 'x'.repeat(80),
+      available_from: 'x'.repeat(80), min_term: 'x'.repeat(80), district_or_street: 'x'.repeat(90), furnished: 'x'.repeat(80) };
+    const h = [800, 750, 700, 650, 600].map((price, i) => ({ price, at: at(i * 7) }));
+    const c = buildCaption(row, { ...text, extracted: ex, summary_uk: 'y'.repeat(900) }, photo, h);
+    expect(c.length).toBeLessThanOrEqual(1024);
+    for (const part of ['🔒', '📅', '💰', '→ 600 €', row.url]) expect(c).toContain(part);
+  });
+});
+
+describe('фото, згенеровані ШІ', () => {
+  const ai = (v: 'yes' | 'maybe' | 'no' | null) => ({ ...photo, ai_photos: v });
+  it('помітний рядок у підписі й значок у топі; звичайні та старі оцінки — без нього', () => {
+    expect(buildCaption(row, text, ai('yes'))).toContain('🤖 Фото: схоже, згенеровані або домальовані ШІ');
+    expect(buildCaption(row, text, ai('maybe'))).toContain('🤖 Фото: можливо, оброблені ШІ');
+    expect(formatTop([{ row, text, photo: ai('yes') }])).toContain('🤖 фото ШІ');
+    expect(formatTop([{ row, text, photo: ai('maybe') }])).toContain('🤖 фото ШІ?');
+    for (const p of [ai('no'), ai(null), photo]) {
+      expect(buildCaption(row, text, p)).not.toContain('🤖');
+      expect(formatTop([{ row, text, photo: p }])).not.toContain('🤖');
+    }
+  });
+  it('старі записи валідні; саме по собі це не відмова', () => {
+    expect(PhotoResultSchema.safeParse(photo).success).toBe(true);
+    expect(PhotoResultSchema.parse(ai('yes')).ai_photos).toBe('yes');
+    expect(isUnfurnished(text, ai('yes'))).toBe(false);
   });
 });

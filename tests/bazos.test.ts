@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CITIES } from '../src/cities.ts';
 import { Db } from '../src/db.ts';
-import { bazos, isListingUrl, parseDetailPage, parsePrice, parseSearchPage, searchPageUrl } from '../src/sources/bazos.ts';
+import { bazos, parseDetailPage, parsePrice, parseSearchPage, redirectTarget, searchPageUrl } from '../src/sources/bazos.ts';
 
 const fixture = (name: string) => readFileSync(new URL(`../fixtures/${name}`, import.meta.url), 'utf-8');
 
@@ -29,7 +29,16 @@ describe('bazos: сторінка пошуку', () => {
       location: 'Poprad 058 01',
       date: '3.11. 2026',
       isTop: true,
+      hasPhoto: true,
     });
+  });
+
+  it('hasPhoto — чи є мініатюра на картці', () => {
+    const noThumb = fixture('bazos-search-p1.html').replace(/<img[^>]*class="obrazek"[^>]*>/, '');
+    expect(parseSearchPage(noThumb).items.map((i) => i.hasPhoto)).toEqual([false, ...Array(19).fill(true)]);
+    // Справжня картка без фото (198759606, 2026-12-23): img.obrazek є, але це заглушка
+    const empty = fixture('bazos-search-p1.html').replace(/<img src="[^"]*"( class="obrazek")/, '<img src="https://www.bazos.sk/obrazky/empty.gif"$1');
+    expect(parseSearchPage(empty).items.map((i) => i.hasPhoto)).toEqual([false, ...Array(19).fill(true)]);
   });
 
   it('розпізнає TOP-оголошення', () => {
@@ -46,6 +55,15 @@ describe('bazos: сторінка пошуку', () => {
     }
     expect(count).toBe(32);
     expect(ids.size).toBe(32);
+  });
+
+  it('загальна кількість із пробілами й nbsp; сусіднє число не приклеюється', () => {
+    const total = (t: string) => parseSearchPage(`<div class="listainzerat"><div class="inzeratynadpis">Zobrazených 1-20 inzerátov ${t}</div></div>`).total;
+    expect(total('z 152')).toBe(152);
+    expect(total('z 1 234')).toBe(1234);
+    expect(total('z 1&nbsp;234')).toBe(1234);
+    expect(total('z 12\u202f345 Cena')).toBe(12345);
+    expect(total('z 152 20')).toBe(152);
   });
 
   it('формує URL пагінації', () => {
@@ -102,9 +120,12 @@ describe('parsePrice', () => {
   ])('%s → %s', (text, expected) => expect(parsePrice(text)).toBe(expected));
 });
 
-describe('isListingUrl', () => {
-  it('сторінка оголошення', () => expect(isListingUrl('https://reality.bazos.sk/inzerat/196186050/3-izbovy-byt.php')).toBe(true));
-  it('редирект видаленого на пошук', () => expect(isListingUrl('https://reality.bazos.sk/inzeraty/delta-pekny/')).toBe(false));
+describe('redirectTarget', () => {
+  const url = 'https://reality.bazos.sk/inzerat/196186050/3-izbovy-byt.php';
+  it('те саме оголошення', () => expect(redirectTarget(url, '/inzerat/196186050/novy.php')).toBe('same'));
+  // Справжня відповідь на видалене 198619770 (2026-12-23)
+  it('видалене', () => expect(redirectTarget(url, 'https://reality.bazos.sk/inzeraty/atraktivny-2/')).toBe('gone'));
+  it('інше', () => expect(redirectTarget(url, 'https://reality.bazos.sk/')).toBe('other'));
 });
 
 /** Підміняє fetch: адреса → відповідь; таймери фейкові, щоб не чекати ввічливі паузи http.ts. */
@@ -147,11 +168,19 @@ describe('bazos: isAlive (звірка і топ)', () => {
     expect(await alive(status(410))).toBe(false);
   });
 
-  it('301 на сторінку пошуку → видалене; 301 на інше оголошення-сторінку → живе; 301 без Location → невідомо', async () => {
+  it('301 на /inzeraty/… → видалене; 301 на інше оголошення-сторінку → живе; 301 без Location → невідомо', async () => {
     expect(await alive(status(301, '/inzeraty/2-izbovy-byt/'))).toBe(false);
-    expect(await alive(status(301, 'https://reality.bazos.sk/prenajmu/byt/'))).toBe(false);
     expect(await alive(status(301, '/inzerat/196497972/2-izbovy-byt-novy.php'))).toBe(true);
     expect(await alive(status(301))).toBeNull();
+  });
+
+  it('будь-який інший редирект (блокування, технічні роботи) → невідомо, не видаляємо', async () => {
+    for (const to of [
+      '/', '/prenajmu/byt/', '/udrzba.php', 'https://www.bazos.sk/', 'https://www.bazos.sk/inzeraty/x/', 'https://evil.example/inzeraty/x/',
+      '/inzerat/111/ine.php', '/x?u=/inzeraty/y/',
+    ]) {
+      expect(await alive(status(301, to)), to).toBeNull();
+    }
   });
 
   it('5xx, 429 і мережева помилка → невідомо (null), запис лишається', async () => {
@@ -160,6 +189,42 @@ describe('bazos: isAlive (звірка і топ)', () => {
     vi.unstubAllGlobals();
     mockFetch({});
     expect(await settle(bazos.isAlive(url))).toBeNull();
+  });
+});
+
+describe('bazos: fetchListing і редиректи', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+  const url = 'https://reality.bazos.sk/inzerat/196497972/2-izbovy-byt.php';
+  const summary = { ...parseSearchPage(fixture('bazos-search-p1.html')).items[0], url };
+  /** Помилка fetchListing, коли сторінка редиректить на `to`, а та відповідає `target`. */
+  const failure = async (to: string, target: () => Response): Promise<unknown> => {
+    vi.unstubAllGlobals();
+    mockFetch({ [url]: () => new Response(null, { status: 301, headers: { location: to } }), [to]: target });
+    return settle(bazos.fetchListing(summary).then(() => 'ok', (err: unknown) => err));
+  };
+
+  it('редирект на /inzeraty/… → 410 (видалене), навіть якщо та сторінка віддає 404', async () => {
+    const to = 'https://reality.bazos.sk/inzeraty/atraktivny-2/';
+    expect(await failure(to, () => new Response('<html></html>'))).toMatchObject({ status: 410 });
+    expect(await failure(to, () => new Response(null, { status: 404 }))).toMatchObject({ status: 410 });
+  });
+
+  it('інший редирект → звичайна помилка без 404/410, навіть якщо кінцева сторінка віддає 404', async () => {
+    const to = 'https://www.bazos.sk/udrzba.php';
+    for (const target of [() => new Response('<html></html>'), () => new Response(null, { status: 404 })]) {
+      const err = await failure(to, target);
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toHaveProperty('status');
+    }
+  });
+
+  it('404 самої сторінки → видалене; той самий ID з новим slug → звичайна сторінка', async () => {
+    mockFetch({ [url]: () => new Response(null, { status: 404 }) });
+    await expect(settle(bazos.fetchListing(summary))).rejects.toMatchObject({ status: 404 });
+    expect(await failure('https://reality.bazos.sk/inzerat/196497972/novy.php', () => new Response(fixture('bazos-detail-196497972.html')))).toBe('ok');
   });
 });
 
@@ -192,5 +257,36 @@ describe('bazos: обхід усіх сторінок пошуку і last_seen'
     await new Promise((r) => setTimeout(r, 5));
     for (const s of items) db.touch(s, db.get(s.source, s.id)!);
     expect(db.notSeenSince(startedAt).map((r) => r.id).sort()).toEqual(['gone1', 'gone2']);
+  });
+
+  /** Обхід, де заявлено `total`, а картки є лише на перших `full` сторінках. */
+  const crawl = async (total: string, full: number, extra: (n: number) => string | null = () => null) => {
+    const p1 = fixture('bazos-search-p1.html').replaceAll('z 152', `z ${total}`);
+    vi.useFakeTimers();
+    let requests = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      const n = Number(url.match(/byt\/(\d+)\//)?.[1] ?? 0) / 20;
+      requests++;
+      return new Response(extra(n) ?? (n < full ? p1.replace(/\/inzerat\/(\d+)\//g, (_m, id) => `/inzerat/${n + 1}${id}/`) : '<html></html>'));
+    });
+    const warnings: string[] = [];
+    const items = await settle(bazos.fetchSearch(CITIES.poprad, (m) => warnings.push(m)));
+    return { items: items.length, warnings, requests };
+  };
+
+  it('порожня сторінка раніше total → віддає знайдене і попереджає', async () => {
+    const r = await crawl('152', 2);
+    expect(r.items).toBe(40);
+    expect(r.warnings).toEqual([expect.stringContaining('зібрано 40 з 152')]);
+  });
+  it('невеликий зсув між сторінками (≥ 90%) — без попередження', async () => {
+    expect(await crawl('150', 7)).toMatchObject({ items: 140, warnings: [] });
+  });
+  it('упирається в MAX_PAGES → попереджає, навіть якщо зібрано понад 90%', async () => {
+    const r = await crawl('1 234', 99);
+    expect(r).toMatchObject({ items: 600, requests: 30 });
+    expect(r.warnings).toEqual([expect.stringContaining('зібрано 600 з 1234')]);
+    vi.unstubAllGlobals();
+    expect((await crawl('620', 99)).warnings).toEqual([expect.stringContaining('зібрано 600 з 620')]);
   });
 });
