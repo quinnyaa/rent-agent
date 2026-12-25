@@ -260,7 +260,7 @@ describe('nehnutelnosti: зникле оголошення', () => {
 
 describe('nehnutelnosti: місто без налаштованого пошуку', () => {
   it('джерело пропускається повністю, а не повертає порожній список', async () => {
-    expect(sourcesFor(CITIES.poprad).map((s) => s.name)).toEqual(['bazos', 'nehnutelnosti']);
+    expect(sourcesFor(CITIES.poprad).map((s) => s.name)).toContain('nehnutelnosti');
     expect(CITIES.kosice.nehnutelnostiPath).toBeUndefined();
     expect(sourcesFor(CITIES.kosice).map((s) => s.name)).toEqual(['bazos']);
     // Якщо все ж викликати напряму — помилка, а не [] (0 оголошень Runner.collect вважає поломкою сайту)

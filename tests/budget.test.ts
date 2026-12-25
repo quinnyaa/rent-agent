@@ -24,16 +24,18 @@ describe('resolveBudget', () => {
 });
 
 describe('withBudget', () => {
-  it.each(Object.values(CITIES))('$key: змінює лише верхню межу в обох джерелах', (city) => {
+  it.each(Object.values(CITIES))('$key: змінює лише верхню межу в усіх джерелах', (city) => {
     const before = structuredClone(city);
     const c = withBudget(city, 1234);
     expect(c.bazosQuery).toBe(city.bazosQuery.replace(/cenado=\d+/, 'cenado=1234'));
     expect(c.nehnutelnostiPath).toBe(city.nehnutelnostiPath?.replace(/priceTo=\d+/, 'priceTo=1234'));
+    expect(c.zoznamrealitQuery).toBe(city.zoznamrealitQuery?.replace(/cenado-\d+/, 'cenado-1234'));
     expect(city).toEqual(before);
   });
   it('нижня межа, не менша за бюджет, прибирається', () => {
     expect(withBudget(CITIES.kosice, 400).bazosQuery).toContain('&cenaod=&cenado=400&');
     expect(withBudget(CITIES.poprad, 250).nehnutelnostiPath).toMatch(/&priceTo=250$/);
+    expect(withBudget(CITIES.poprad, 250).zoznamrealitQuery).toMatch(/typ-prenajom\|cenado-250$/);
   });
   it('без priceTo у шляху — додається', () => {
     expect(withBudget({ ...CITIES.poprad, nehnutelnostiPath: '/x?categories=1' }, 500).nehnutelnostiPath).toBe('/x?categories=1&priceTo=500');

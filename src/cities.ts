@@ -12,6 +12,11 @@ export interface City {
    * Не задано — джерело nehnutelnosti для міста пропускається.
    */
   nehnutelnostiPath?: string;
+  /**
+   * Пошук на zoznamrealit.sk: параметр `q` (частини через «|», docs/source-zoznamrealit.md).
+   * Не задано — джерело zoznamrealit для міста пропускається.
+   */
+  zoznamrealitQuery?: string;
 }
 
 export const CITIES: Record<string, City> = {
@@ -22,6 +27,9 @@ export const CITIES: Record<string, City> = {
     // categories: 11/12/300001 — 1/2/3-кімнатні, 16 apartmány, 17 lofty, 18 mezonety, 200000 domy (docs/source-nehnutelnosti.md)
     nehnutelnostiPath:
       '/vysledky/poprad/prenajom?categories=11&categories=12&categories=300001&categories=16&categories=17&categories=18&categories=200000&priceTo=800&priceFrom=300',
+    // Локація — лише округ (Svit, Tatry теж); далекі відсіює аналіз за вимогою «до ~5 км»
+    zoznamrealitQuery:
+      'okres-poprad|druh-1-izbovy-byt|druh-2-izbovy-byt|druh-3-izbovy-byt|druh-rekreacny-apartman|typ-prenajom|cenaod-300|cenado-800',
   },
   kosice: {
     key: 'kosice',
@@ -51,7 +59,7 @@ export const CITIES: Record<string, City> = {
 export const DEFAULT_CITY = CITIES.poprad;
 
 /**
- * Місто з іншою верхньою межею ціни в пошуку (`cenado` на bazos, `priceTo` на nehnutelnosti); решта фільтра без змін.
+ * Місто з іншою верхньою межею ціни в пошуку (`cenado` на bazos і zoznamrealit, `priceTo` на nehnutelnosti); решта фільтра без змін.
  * Нижня межа, не менша за бюджет, прибирається: порожній діапазон дав би 0 оголошень і хибний алерт «пошук зламався».
  */
 export function withBudget(city: City, budget: number): City {
@@ -69,6 +77,10 @@ export function withBudget(city: City, budget: number): City {
       .replace(/cenado=\d*/, `cenado=${budget}`)
       .replace(/cenaod=(\d*)/, (_m, min: string) => `cenaod=${keepMin(min)}`),
     nehnutelnostiPath: path,
+    zoznamrealitQuery: city.zoznamrealitQuery
+      ?.replace(/\|cenado-\d+/, '')
+      .replace(/\|cenaod-(\d+)/, (m, min: string) => (keepMin(min) ? m : ''))
+      .concat(`|cenado-${budget}`),
   };
 }
 

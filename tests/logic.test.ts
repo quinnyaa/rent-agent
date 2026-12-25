@@ -361,6 +361,31 @@ describe('дублікати між сайтами', () => {
     expect(findTwin({ ...listing, description: shortText }, [twin({ raw_text: shortText })])).toBeNull();
   });
 
+  it('один сайт додає до того самого тексту своє (таблиця параметрів, контакт) — дублікат', () => {
+    const table = 'Typ: Byt\nUlica: Podjavorinskej\nZÁKLADNÉ ÚDAJE\nVlastníctvo: osobné\nÚžitková plocha: 54 m²\n\n';
+    expect(findTwin(listing, [twin({ raw_text: table + bazosText })])?.id).toBe('197391295');
+    // довший текст може бути й у нового оголошення; HTML-сутності — не слова
+    expect(findTwin({ ...listing, description: `${nehnText} &gt; Viac na našom webe` }, [twin()])?.id).toBe('197391295');
+  });
+
+  it('у коротшому тексті є своє слово чи число, інша площа або інший порядок — не дублікат', () => {
+    const table = 'Typ: Byt\nVlastníctvo: osobné\n\n';
+    const not = (raw_text: string, description = nehnText) => expect(findTwin({ ...listing, description }, [twin({ raw_text })])).toBeNull();
+    not(table + bazosText.replace('podlažie 3.p/8', 'podlažie 5.p/8'));
+    not(table + bazosText.replace('s balkónom', 's loggiou'));
+    not(table + body.join(' ').split(' ').reverse().join(' '));
+    // однаковий текст у різних квартир одного будинку: відрізняється лише площа в параметрах
+    not(nehnText.replace('Plocha: 54', 'Úžitková plocha: 71'));
+  });
+
+  it('кілька двійників: перевага тому, що підійшов, далі — відхиленому за фото', () => {
+    const photoNo = twin({ id: 'p', status: 'rejected', reject_reason: 'фото 3/10 < 5: темно' });
+    const textNo = twin({ id: 't', status: 'rejected', reject_reason: 'текст: немає меблів' });
+    expect(findTwin(listing, [textNo, photoNo, twin()])?.id).toBe('197391295');
+    expect(findTwin(listing, [textNo, photoNo])?.id).toBe('p');
+    expect(findTwin(listing, [textNo])?.id).toBe('t');
+  });
+
   it('доля дубліката залежить від вердикту двійника', () => {
     expect(twinOutcome(twin({ status: 'notified' }))).toBe('matched');
     expect(twinOutcome(twin({ status: 'matched' }))).toBe('matched');

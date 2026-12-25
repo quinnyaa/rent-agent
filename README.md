@@ -1,7 +1,8 @@
 # rent-agent
 
 A personal apartment-hunting agent for Slovakia. Once an hour it checks the rental search on
-[reality.bazos.sk](https://reality.bazos.sk) and [nehnutelnosti.sk](https://www.nehnutelnosti.sk), has Claude read every new listing (text first, then all the photos)
+[reality.bazos.sk](https://reality.bazos.sk), [nehnutelnosti.sk](https://www.nehnutelnosti.sk) and
+[zoznamrealit.sk](https://www.zoznamrealit.sk), has Claude read every new listing (text first, then all the photos)
 against your own requirements, and sends the ones that fit to Telegram.
 
 - **Runs locally on your Mac.** Scheduled with launchd, with an optional menu-bar icon (SwiftBar).
@@ -15,7 +16,7 @@ against your own requirements, and sends the ones that fit to Telegram.
 > are in Slovak; prompts and criteria are in English. To get messages in another language, see
 > [Make it yours](#make-it-yours).
 
-> **Disclaimer.** This is a personal tool, not affiliated with bazos.sk or nehnutelnosti.sk. It reads public search pages the way a browser
+> **Disclaimer.** This is a personal tool, not affiliated with bazos.sk, nehnutelnosti.sk or zoznamrealit.sk. It reads public search pages the way a browser
 > would. Use it only for your own apartment search, don't increase the request rate, and respect the site's terms.
 > Everything it collects (database, photos, shortlist) is stored on your machine.
 
@@ -195,9 +196,21 @@ range, and copy the path with the query string from the address bar into the sam
 
 Leave out `page=` (the agent adds it) and don't add `order=` (the site's `robots.txt` disallows sorted result pages).
 A city without `nehnutelnostiPath` simply skips this source. The category ids are listed in
-`docs/source-nehnutelnosti.md`. Agencies often post the same flat on both sites. A listing is treated as a duplicate only when it is certain: the
-same price and the same ad text (ignoring whitespace, case and contact details) as a listing from the other site that
-already has a verdict. Such a duplicate is not analyzed or sent again — it inherits the verdict and is marked
+`docs/source-nehnutelnosti.md`.
+
+**zoznamrealit.sk (optional, per city).** The search filter goes into the same city entry as one string:
+
+```ts
+  zoznamrealitQuery: 'okres-zilina|druh-1-izbovy-byt|druh-2-izbovy-byt|typ-prenajom|cenado-700',
+```
+
+It is the `q` parameter from the address bar after a search on the site (`%7C` is `|`). Only Poprad is configured; a
+city without it skips this source. Details: `docs/source-zoznamrealit.md`.
+
+**Duplicates.** Agencies often post the same flat on several sites. A listing is treated as a duplicate only when it is
+certain: the same price and the same ad text (ignoring whitespace, case and contact details) as a listing from another
+site that already has a verdict. One of the texts may contain something extra (bazos ads often start with a table of
+parameters), but the shorter one must not have a single word or number of its own. Such a duplicate is not analyzed or sent again — it inherits the verdict and is marked
 `дублікат <site>:<id>` in `reject_reason`. Anything less certain is analyzed and sent as usual. The top 12 in the run
 summary covers all sites together and shows such a pair once. In the top only, listings
 from different sites with the same price, rooms, area and street are also shown once, even if their texts differ.
@@ -265,7 +278,7 @@ npm run schedule:uninstall        # remove completely
 
 A normal run only sees what is in the search results, so listings that vanished from the site would stay in the
 database. A sync run does a normal run and then checks every stored listing that was not in the search (bazos: a HEAD
-request, nehnutelnosti: the page). Gone → removed from the database together with its photos. Still reachable, or could
+request, nehnutelnosti: the page, zoznamrealit: a HEAD request). Gone → removed from the database together with its photos. Still reachable, or could
 not be checked → kept. Sync is skipped if the search itself failed.
 
 - **Automatically once a day:** a scheduled (launchd) run also syncs when the last sync was 24 hours ago or more (or
@@ -366,7 +379,7 @@ Listings that no longer open on the site are deleted from the database together 
 | "🔑" in the menu bar / an auth alert in Telegram | The Claude CLI login expired: run `claude auth login` |
 | Listings stay `pending_analysis` | Usually the subscription limit; they are retried on the next run. The reason is in the Telegram summary and in `data/logs/` |
 | Nothing arrives in Telegram | Check `.env`; try `npm run once -- --dry-run --limit 3` and read the output |
-| The search returns 0 listings / the parser fails | The site (bazos or nehnutelnosti) may have changed its markup — see [Development](#development) |
+| The search returns 0 listings / the parser fails | The site (bazos, nehnutelnosti or zoznamrealit) may have changed its markup — see [Development](#development) |
 | A run seems stuck | The lock is released automatically when the process is dead; manually: `rm data/run.lock` |
 | You changed `criteria.md` and want old listings re-evaluated | Put them back in the queue (below) |
 
@@ -401,6 +414,8 @@ npm run typecheck   # tsc --noEmit
 - **nehnutelnosti changed its page format:** the adapter reads the JSON embedded in the page (Next.js data and JSON-LD),
   not the markup — see `docs/source-nehnutelnosti.md`, `src/sources/nehnutelnosti.ts`, `tests/nehnutelnosti.test.ts`.
   The fixtures are trimmed to that embedded data with seller details replaced by placeholders.
+- **zoznamrealit changed its markup:** see `docs/source-zoznamrealit.md`, `src/sources/zoznamrealit.ts`,
+  `tests/zoznamrealit.test.ts`.
 - **A new listings site:** create `src/sources/<name>.ts` implementing `SourceAdapter` (`src/sources/types.ts`) and
   register it in `src/sources/index.ts`. All site requests must go through `src/http.ts`, which only talks to the
   hosts in `ALLOWED_DOMAINS` — add the new site's page and photo hosts there. If the source is configured per city,
@@ -409,5 +424,5 @@ npm run typecheck   # tsc --noEmit
 
 ## License
 
-[MIT](LICENSE). The HTML files in `fixtures/` are saved pages of reality.bazos.sk and nehnutelnosti.sk used only as parser test data; seller
+[MIT](LICENSE). The HTML files in `fixtures/` are saved pages of reality.bazos.sk, nehnutelnosti.sk and zoznamrealit.sk used only as parser test data; seller
 contact details in them are replaced with placeholders.
