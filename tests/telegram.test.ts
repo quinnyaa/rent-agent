@@ -1,5 +1,9 @@
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TelegramNotifier } from '../src/telegram.ts';
+
+// Файл лише читається й кладеться у форму — вміст не важливий
+const PHOTO = fileURLToPath(import.meta.url);
 
 const ok = () => Response.json({ ok: true });
 const tooMany = (sec: number) => Response.json({ ok: false, description: 'Too Many Requests', parameters: { retry_after: sec } }, { status: 429 });
@@ -36,7 +40,7 @@ describe('TelegramNotifier: одна черга і спільна пауза (б
   it('одночасні альбоми й повідомлення йдуть строго по одному, у порядку викликів', async () => {
     const s = server(ok);
     const tg = new TelegramNotifier('t', 'c');
-    expect(await settled([tg.sendListing('a', []), tg.sendMessage('b'), tg.sendListing('c', [])])).toEqual(['fulfilled', 'fulfilled', 'fulfilled']);
+    expect(await settled([tg.sendListing('a', [PHOTO]), tg.sendMessage('b'), tg.sendListing('c', [PHOTO])])).toEqual(['fulfilled', 'fulfilled', 'fulfilled']);
     expect(s.max).toBe(1);
     expect(s.calls.map((c) => c.method)).toEqual(['sendMediaGroup', 'sendMessage', 'sendMediaGroup']);
   });
@@ -44,7 +48,7 @@ describe('TelegramNotifier: одна черга і спільна пауза (б
   it('429 зупиняє всю чергу на retry_after; багато 429 поспіль не з\'їдають спроби', async () => {
     const s = server((n) => (n <= 6 ? tooMany(5) : ok()));
     const tg = new TelegramNotifier('t', 'c');
-    expect(await settled(Array.from({ length: 6 }, (_, i) => tg.sendListing(String(i), [])))).toEqual(Array(6).fill('fulfilled'));
+    expect(await settled(Array.from({ length: 6 }, (_, i) => tg.sendListing(String(i), [PHOTO])))).toEqual(Array(6).fill('fulfilled'));
     expect(s.max).toBe(1);
     expect(s.calls).toHaveLength(12); // 6 відмов + 6 успішних
     for (let i = 1; i <= 6; i++) expect(s.calls[i].at - s.calls[i - 1].at).toBeGreaterThanOrEqual(6000);

@@ -10,6 +10,16 @@ function isAlive(pid: number): boolean {
   }
 }
 
+/** Чи тримає lock живий процес. */
+export function isLocked(path: string): boolean {
+  try {
+    const pid = Number(readFileSync(path, 'utf-8').trim());
+    return !!pid && isAlive(pid);
+  } catch {
+    return false;
+  }
+}
+
 /** Повертає функцію звільнення або null, якщо інший запуск ще працює. */
 export function acquireLock(path: string): (() => void) | null {
   mkdirSync(dirname(path), { recursive: true });

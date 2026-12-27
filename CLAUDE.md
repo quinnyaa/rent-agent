@@ -46,7 +46,9 @@ src/photos.ts           перші фото (до 15) → data/photos/<source>-<
 src/telegram.ts         TelegramNotifier (одна черга, спільна пауза після 429) / ConsoleNotifier, buildCaption (≤1024 симв.: блок фактів factLines + плюси/мінуси), pickPhotos, rankTop, formatTop
 src/shortlist.ts        дописує підхожі в shortlist.md
 src/sync.ts             syncGone / syncLine: звірка (перевірка сторінок оголошень, яких немає в пошуку); syncDue — чи пора щодобовій автозвірці
-src/feedback.ts         збір оцінок 👍/👎 (getUpdates → таблиця feedback, offset у meta), звіт; feedback-cli.ts — `npm run feedback` і --quiet для плагіна
+src/feedback.ts         getUpdates: оцінки 👍/👎 → таблиця feedback, посилання з чату → link_requests (offset у meta), звіт; feedback-cli.ts — `npm run feedback` і --quiet для плагіна
+src/links.ts            LinkChecker: відповідь на посилання з чату (з БД або повний аналіз), блок «Не за критеріями», повтори
+src/verdict.ts          textRejection / photoRejection: reject_reason, спільні для прогону й посилань
 src/dedup.ts            дублікати між сайтами (findTwin) і повторні публікації на тому ж (findRepost): та сама ціна + той самий текст (між сайтами — sameTextAcrossSites)
 src/problems.ts         describeProblem: коротка причина помилки для підсумку Telegram; AUTH_HINT
 src/lock.ts             data/run.lock з PID; застарілий lock знімається автоматично
@@ -63,7 +65,7 @@ scripts/run.sh          обгортка прогону: PATH, RUN_TRIGGER (бе
 scripts/schedule.sh     керування launchd-агентом com.rentagent.poprad: interval 60|180|300|1440 (без позачергового прогону),
                         enable/disable/status/install/uninstall; run-now і sync — run.sh у фоні повз launchd (RUN_TRIGGER=manual);
                         model text|photo sonnet|opus|haiku і effort text|photo low…max|default — пишуть data/settings.env атомарно
-scripts/feedback.sh     забирає натискання 👍/👎; плагін запускає щохвилини у фоні (data/feedback.lock)
+scripts/feedback.sh     забирає натискання 👍/👎 і посилання з чату; плагін запускає щохвилини у фоні (data/feedback.lock, data/links.lock)
 scripts/claude-login.sh `claude auth login` для кнопки «Увійти в Claude…» у плагіні
 scripts/swiftbar/       плагін рядка меню; читає data/rent.db, data/run.lock, data/settings.env, data/schedule.loaded і логи;
                         підменю «Місто», «Бюджет», «Розклад», «Модель тексту», «Effort тексту», «Модель фото», «Effort фото»
@@ -145,6 +147,8 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
   рахується спробою (стеля очікування — 15 хв на повідомлення). `Runner` відправки не чекає (`background`), щоб паузи не
   гальмували аналіз; `settle()` — перед підсумком і закриттям БД. Тому `markNotified` діє лише на `matched`: поки
   повідомлення чекало, пошук міг повернути оголошення в `new` через нову ціну.
+- **Група → супергрупа:** ID чату змінюється; `TelegramNotifier` бере новий із `migrate_to_chat_id`, повторює виклик і зберігає в
+  `meta.telegram:chat:<старий>`. Чинний ID — лише через `currentChatId`, не напряму з env.
 - **Неповний пошук не мовчить:** зібрано < 90% заявленого або досягнуто MAX_PAGES → `warn` у `fetchSearch` (підсумок і
   `runs.error`), знайдене обробляється.
 - **Зарезервовані** (`extracted.reserved`, визначає модель, не regex): на вердикт і оцінки не впливають; `🔒` у підписі й
@@ -174,6 +178,13 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
   нічого не фільтрують. Від 20 оцінених квартир (≥ 5 кожного виду) останні 8+8 ідуть у промпт тексту (`tasteExamples` →
   `prompts/taste.md`): ±1 бал, вердикт — ніколи; заголовків продавця там немає (недовірені дані). Тоді ж підсумок нагадує
   уточнити `criteria.md` — правити його лише за згодою користувача.
+- **Посилання з чату** (вимога користувача: відповідь — завжди, навіть якщо не за критеріями): `SourceAdapter.parseLink` → черга
+  `link_requests` (у БД — до зсуву offset) → `LinkChecker`. Є в БД з вердиктом — береться звідти, вердикт не міняється, бракує лише
+  фото — оцінюються вони; інакше сторінка → текст → фото, причому фото й за `verdict=no`. Запис у БД — після вдалої сторінки.
+  Місто нового — з локації (`cityOf`), бюджет — цього міста. На сайти ходить лише один процес: обробник бере `links.lock` і
+  дивиться на `run.lock`, прогін — навпаки (`waitForLinks`), порядок не міняти. Під час прогону йдуть лише готові відповіді з БД, решту
+  прогін обробляє на початку й у кінці. `listings.requested = 1` — додане за посиланням: `isEmpty` їх не рахує, інакше одне
+  посилання скасувало б `FIRST_RUN_LIMIT`. Ліміт Claude — повтор через 30 хв до доби, інші помилки — 3 спроби; у чат — одне попередження.
 - **Версія моделі:** справжній ID з `modelUsage` — у лозі й підсумку («фактично: …»). `SONNET_MODEL_ID` у settings.env
   (типово не задано) → `ANTHROPIC_DEFAULT_SONNET_MODEL` дочірнього `claude`. `run.sh` бере `~/.local/bin/claude` першим.
 - **Прогони без `finished_at`:** SIGINT/SIGTERM записує «перервано (…)»; старі завислі `markInterrupted` закриває на старті —
@@ -257,7 +268,7 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
 - **zoznamrealit змінив розмітку** — `docs/source-zoznamrealit.md`, `src/sources/zoznamrealit.ts`, `tests/zoznamrealit.test.ts`.
 - **Нове джерело** — `src/sources/<name>.ts`, що реалізує `SourceAdapter`, + реєстрація в `src/sources/index.ts`
   + домени сторінок і фото в `ALLOWED_DOMAINS` (`src/http.ts`). Якщо джерело налаштовується не для всіх міст —
-  `supports(city)`. `fetchListing` має кидати `HttpError` 404/410 для видалених; `isAlive` повертає `null`, якщо перевірити не вдалося.
+  `supports(city)`. `parseLink` розпізнає посилання з чату. `fetchListing` має кидати `HttpError` 404/410 для видалених; `isAlive` повертає `null`, якщо перевірити не вдалося.
 - **Фільтр пошуку / нове місто** — `bazosQuery` у `src/cities.ts` (канонічна форма без `rubriky`/`Submit`/`crp`/`kitx`,
   інакше ламаються сторінки 2+) і, за бажання, `nehnutelnostiPath` (шлях із query з адресного рядка, без `page=` і `order=`;
   фільтр користувача — категорії, ціни — не «чистити») та `zoznamrealitQuery`; вибір — `--city <key>` > env `CITY` > `CITY` у `data/settings.env` (плагін, `schedule.sh city`) > poprad (`resolveCityKey`);

@@ -149,6 +149,12 @@ export const zoznamrealit: SourceAdapter = {
     return [...byId.values()];
   },
 
+  parseLink({ hostname, pathname }) {
+    const url = `${BASE}${pathname.replace(/\/$/, '')}`;
+    const id = /^(www\.)?zoznamrealit\.sk$/.test(hostname) ? listingId(url) : null;
+    return id ? { id, url } : null;
+  },
+
   async fetchListing(summary) {
     const page = await fetchPage(summary.url);
     if (page.url !== summary.url) {

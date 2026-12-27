@@ -38,6 +38,10 @@ export interface SourceAdapter {
    * Якщо зібрано помітно менше, ніж заявляє сайт, — `warn` із поясненням (іде в підсумок і runs.error).
    */
   fetchSearch(city: City, warn?: (msg: string) => void): Promise<ListingSummary[]>;
+  /**
+   * Посилання на оголошення цього сайту (з чату) → ID і канонічна адреса без query; null — інший сайт або не оголошення.
+   */
+  parseLink(url: URL): { id: string; url: string } | null;
   /** Кидає HttpError 404/410, якщо оголошення видалене. */
   fetchListing(summary: ListingSummary): Promise<Listing>;
   /** Чи сторінка оголошення ще відкривається. null — не вдалося перевірити (мережа/5xx). */

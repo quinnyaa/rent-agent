@@ -1,7 +1,11 @@
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Db } from '../src/db.ts';
-import { collectFeedback, feedbackReport, type TelegramApi } from '../src/feedback.ts';
+import { collectFeedback, currentChatId, feedbackReport, rememberChatId, type TelegramApi } from '../src/feedback.ts';
 import { TelegramNotifier, voteKeyboard } from '../src/telegram.ts';
+
+// Файл лише читається й кладеться у форму — вміст не важливий
+const PHOTO = fileURLToPath(import.meta.url);
 
 const press = (update_id: number, data: string, over: Record<string, unknown> = {}) => ({
   update_id,
@@ -64,6 +68,44 @@ describe('збір оцінок 👍/👎', () => {
   });
 });
 
+describe('посилання з чату', () => {
+  const msg = (update_id: number, text: string, over: Record<string, unknown> = {}) => ({
+    update_id, message: { message_id: 70 + update_id, chat: { id: -100 }, from: { is_bot: false }, text, ...over },
+  });
+  const queued = () => db.dueLinks().map((l) => [l.source, l.id, l.url, l.message_id]);
+
+  it('розпізнає всі три сайти, прибирає query, бере без https і з text_link', async () => {
+    const tg = api([
+      msg(1, 'глянь https://reality.bazos.sk/inzerat/123/byt.php?utm=1, і nehnutelnosti.sk/detail/JuAb_1/byt'),
+      msg(2, 'тут', { entities: [{ type: 'text_link', url: 'https://zoznamrealit.sk/byt-poprad-992002' }] }),
+    ]);
+    await collectFeedback(tg.call, db, '-100');
+    expect(queued()).toEqual([
+      ['bazos', '123', 'https://reality.bazos.sk/inzerat/123/byt.php', 71],
+      ['nehnutelnosti', 'JuAb_1', 'https://www.nehnutelnosti.sk/detail/JuAb_1/byt', 71],
+      ['zoznamrealit', '992002', 'https://www.zoznamrealit.sk/byt-poprad-992002', 72],
+    ]);
+    expect(tg.calls.filter((c) => c.method === 'setMessageReaction')).toHaveLength(2);
+  });
+  it('чужий чат, боти й текст без посилань ігноруються; інший сайт чи пошук → коротка відповідь', async () => {
+    const link = 'https://reality.bazos.sk/inzerat/123/byt.php';
+    const tg = api([
+      msg(1, link, { chat: { id: 5 } }), msg(2, link, { from: { is_bot: true } }), msg(3, 'привіт. як справи?'),
+      msg(4, 'https://evil.sk/reality.bazos.sk/inzerat/1/x.php'), msg(5, 'https://reality.bazos.sk/prenajmu/byt/'),
+    ]);
+    await collectFeedback(tg.call, db, '-100');
+    expect(queued()).toEqual([]);
+    expect(tg.calls.filter((c) => c.method === 'sendMessage').map((c) => c.body.reply_parameters.message_id)).toEqual([74, 75]);
+  });
+  it('те саме оновлення вдруге не дублює запит', async () => {
+    const update = msg(1, 'https://reality.bazos.sk/inzerat/123/byt.php');
+    await collectFeedback(api([update]).call, db, '-100');
+    db.setMeta('telegram:offset', '0');
+    await collectFeedback(api([update]).call, db, '-100');
+    expect(queued()).toHaveLength(1);
+  });
+});
+
 describe('кнопки під альбомом', () => {
   const stub = (failButtons: boolean) => {
     const bodies: { method: string; body: any }[] = [];
@@ -77,7 +119,7 @@ describe('кнопки під альбомом', () => {
   };
   it('окреме повідомлення-відповідь на альбом із двома кнопками', async () => {
     const bodies = stub(false);
-    await new TelegramNotifier('t', 'c').sendListing('підпис', [], { key: 'bazos:1', label: 'Byt · 600 €' });
+    await new TelegramNotifier('t', 'c').sendListing('підпис', [PHOTO], { key: 'bazos:1', label: 'Byt · 600 €' });
     expect(bodies.map((b) => b.method)).toEqual(['sendMediaGroup', 'sendMessage']);
     expect(bodies[1].body).toMatchObject({ reply_parameters: { message_id: 42 }, disable_notification: true });
     expect(bodies[1].body.reply_markup.inline_keyboard[0]).toHaveLength(2);
@@ -85,13 +127,36 @@ describe('кнопки під альбомом', () => {
   it('кнопки йдуть одразу за своїм альбомом, навіть якщо в черзі вже чекають інші', async () => {
     const bodies = stub(false);
     const tg = new TelegramNotifier('t', 'c');
-    await Promise.all(['1', '2'].map((id) => tg.sendListing(id, [], { key: `bazos:${id}`, label: id })));
+    await Promise.all(['1', '2'].map((id) => tg.sendListing(id, [PHOTO], { key: `bazos:${id}`, label: id })));
     expect(bodies.map((b) => b.method)).toEqual(['sendMediaGroup', 'sendMessage', 'sendMediaGroup', 'sendMessage']);
     expect(bodies[1].body.text).toBe('1');
+  });
+  it('без фото — одне повідомлення з кнопками; відповідь прив\'язана до посилання', async () => {
+    const bodies = stub(false);
+    const tg = new TelegramNotifier('t', 'c');
+    await tg.sendListing('підпис', [], { key: 'bazos:1', label: 'x' }, 9);
+    await tg.sendListing('підпис', [PHOTO], undefined, 9);
+    expect(bodies.map((b) => b.method)).toEqual(['sendMessage', 'sendMediaGroup']);
+    expect(bodies[0].body).toMatchObject({ text: 'підпис', reply_parameters: { message_id: 9 }, reply_markup: expect.anything() });
+    expect(JSON.parse(bodies[1].body.get('reply_parameters')).message_id).toBe(9);
+  });
+  it('група стала супергрупою: той самий виклик іде на новий ID, наступні — одразу туди', async () => {
+    const chats: string[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const id = init.body instanceof FormData ? String(init.body.get('chat_id')) : JSON.parse(init.body as string).chat_id;
+      chats.push(id);
+      if (id === '-5') return Response.json({ ok: false, description: 'upgraded', parameters: { migrate_to_chat_id: -1005 } }, { status: 400 });
+      return Response.json({ ok: true, result: [{ message_id: 1 }] });
+    });
+    const tg = new TelegramNotifier('t', currentChatId(db, '-5'), (id) => rememberChatId(db, '-5', id));
+    // Обидва тіла створено ще зі старим ID
+    await Promise.all([tg.sendListing('a', [PHOTO], undefined, 9), tg.sendMessage('b')]);
+    expect(chats).toEqual(['-5', '-1005', '-1005']);
+    expect(currentChatId(db, '-5')).toBe('-1005');
   });
   it('збій кнопок не робить оголошення ненадісланим', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     stub(true);
-    await expect(new TelegramNotifier('t', 'c').sendListing('підпис', [], { key: 'bazos:1', label: 'x' })).resolves.toBeUndefined();
+    await expect(new TelegramNotifier('t', 'c').sendListing('підпис', [PHOTO], { key: 'bazos:1', label: 'x' })).resolves.toBeUndefined();
   });
 });

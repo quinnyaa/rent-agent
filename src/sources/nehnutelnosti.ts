@@ -321,6 +321,12 @@ export const nehnutelnosti: SourceAdapter = {
     return [...byId.values()];
   },
 
+  parseLink({ hostname, pathname }) {
+    const url = `${BASE}${pathname}`;
+    const id = /^(www\.)?nehnutelnosti\.sk$/.test(hostname) ? detailId(url) : null;
+    return id ? { id, url } : null;
+  },
+
   async fetchListing(summary) {
     const page = await fetchPage(summary.url);
     // Видалене оголошення: 307 на /vysledky; зміна slug — 308 на ту саму /detail/<id>/…

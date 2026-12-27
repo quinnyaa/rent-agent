@@ -155,6 +155,12 @@ export const bazos: SourceAdapter = {
     return [...byId.values()];
   },
 
+  parseLink({ hostname, pathname }) {
+    const url = `${BASE}${pathname}`;
+    const id = hostname === 'reality.bazos.sk' ? listingId(url) : null;
+    return id ? { id, url } : null;
+  },
+
   async fetchListing(summary) {
     const { url } = summary;
     let page;

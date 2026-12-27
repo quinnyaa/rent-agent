@@ -16,11 +16,10 @@ import type { Listing, ListingSummary, SourceAdapter } from './sources/types.ts'
 import {
   buildCaption, escapeHtml, fitsMessage, formatTop, formatWeakList, looksSameFlat, pickPhotos, rankTop, splitMessage, topKey, voteTarget, withinPrice, type Notifier, type RankedListing,
 } from './telegram.ts';
-import { LAST_BUTTON_META, tasteExamples, tasteReminder } from './feedback.ts';
+import { tasteExamples, tasteReminder } from './feedback.ts';
+import { NO_PHOTOS, photoRejection, textRejection } from './verdict.ts';
 
 export const MAX_ATTEMPTS = 5;
-/** reject_reason оголошення без фото (на цей текст спираються SQL-запити в README). */
-const NO_PHOTOS = 'немає фото';
 const ALERT_COOLDOWN_MS = 6 * 3600_000;
 const TOP_N = 12;
 /** Скільки ключів пам'ятати в meta.top:seen (найстаріші витісняються). */
@@ -327,10 +326,10 @@ export class Runner {
       return this.claudeFailed(s, 'текст', err, say);
     }
     say(`текст: ${text.verdict} ${text.score}/10 — ${text.summary_uk}`);
-    if (text.verdict === 'no') say('→ відхилено за текстом');
-    if (text.verdict === 'no') {
-      const reason = [...text.reasons, ...text.red_flags].join('; ');
-      this.db.setStatus(s.source, s.id, 'rejected', { reason: `текст: ${reason}` });
+    const textReason = textRejection(text);
+    if (textReason) {
+      say('→ відхилено за текстом');
+      this.db.setStatus(s.source, s.id, 'rejected', { reason: textReason });
       return 'done';
     }
 
@@ -370,16 +369,10 @@ export class Runner {
       }
       say(`фото: ${photo.score}/10 — ${photo.summary_uk}`);
     }
-    if (photo.score < this.o.photoScoreMin) {
-      say(`→ відхилено за фото (${photo.score} < ${this.o.photoScoreMin})`);
-      this.db.setStatus(s.source, s.id, 'rejected', {
-        reason: `фото ${photo.score}/10 < ${this.o.photoScoreMin}: ${photo.summary_uk}`,
-      });
-      return 'done';
-    }
-    if (isUnfurnished(text, photo)) {
-      say('→ відхилено за фото: без меблів');
-      this.db.setStatus(s.source, s.id, 'rejected', { reason: `фото ${photo.score}/10: без меблів — ${photo.furniture}` });
+    const photoReason = photoRejection(text, photo, this.o.photoScoreMin);
+    if (photoReason) {
+      say(`→ відхилено за фото: ${photoReason}`);
+      this.db.setStatus(s.source, s.id, 'rejected', { reason: photoReason });
       return 'done';
     }
 
@@ -529,7 +522,6 @@ export class Runner {
       return true;
     }
     this.db.markNotified(row.source, row.id, row.price_text);
-    this.db.setMeta(LAST_BUTTON_META, new Date().toISOString());
     appendShortlist(this.o.shortlist, row, text, photo, caption);
     say('← Telegram: ✅ надіслано, додано в shortlist.md');
     return true;

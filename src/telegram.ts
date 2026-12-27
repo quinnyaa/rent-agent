@@ -17,10 +17,14 @@ export interface VoteTarget {
 }
 
 export interface Notifier {
-  sendListing(caption: string, photoPaths: string[], vote?: VoteTarget): Promise<void>;
+  /** Без фото — звичайним повідомленням. `replyTo` — ID повідомлення, на яке це відповідь (посилання з чату). */
+  sendListing(caption: string, photoPaths: string[], vote?: VoteTarget, replyTo?: number): Promise<void>;
   /** html: true — parse_mode HTML (текст має бути екранований через escapeHtml). */
-  sendMessage(text: string, opts?: { html?: boolean }): Promise<void>;
+  sendMessage(text: string, opts?: { html?: boolean; replyTo?: number }): Promise<void>;
 }
+
+/** Повідомлення могли вже видалити — тоді шлемо без прив'язки. */
+const replyParams = (id: number) => ({ message_id: id, allow_sending_without_reply: true });
 
 const num = (v: unknown): number | null => {
   if (typeof v === 'number' && Number.isFinite(v)) return v;
@@ -154,13 +158,25 @@ export function factLines(row: ListingRow, ex: Extracted, seen?: Seen, history?:
 const aiPhotosLine = (p: PhotoResult): string | null =>
   p.ai_photos === 'yes' ? '🤖 Фото: схоже, згенеровані або домальовані ШІ' : p.ai_photos === 'maybe' ? '🤖 Фото: можливо, оброблені ШІ' : null;
 
-export function buildCaption(row: ListingRow, text: TextResult, photo: PhotoResult, history?: PricePoint[]): string {
-  const facts = [...factLines(row, text.extracted, photo.seen, history), aiPhotosLine(photo)].filter(Boolean).join('\n');
+/** Для відповіді на посилання з чату: чим не за критеріями (порожньо — підходить) і примітки. */
+export interface CheckInfo {
+  mismatches: string[];
+  notes: string[];
+}
 
-  const pros = text.reasons.slice(0, 3).map((r) => short(r, 90));
-  const cons = [...text.red_flags, ...photo.red_flags].slice(0, 3).map((r) => short(r, 90));
+export function buildCaption(row: ListingRow, text: TextResult, photo: PhotoResult | null, history?: PricePoint[], check?: CheckInfo): string {
+  const facts = [...factLines(row, text.extracted, photo?.seen, history), photo && aiPhotosLine(photo)].filter(Boolean).join('\n');
+  const bad = check?.mismatches ?? [];
+  const head = check
+    ? [bad.length ? `❌ Не за критеріями:\n${bad.slice(0, 4).map((m) => `• ${short(m, 100)}`).join('\n')}` : photo ? '✅ За критеріями' : null, ...check.notes].filter(Boolean).join('\n')
+    : '';
 
-  let scores = `⭐ Текст ${text.score}/10 · Фото ${photo.score}/10`;
+  // Уже сказане в «Не за критеріями» не повторюємо
+  const fresh = (r: string) => !bad.includes(r) && !(bad.length && r.startsWith('Не виконано: '));
+  const pros = text.reasons.filter(fresh).slice(0, 3).map((r) => short(r, 90));
+  const cons = [...text.red_flags, ...(photo?.red_flags ?? [])].filter(fresh).slice(0, 3).map((r) => short(r, 90));
+
+  let scores = `⭐ Текст ${text.score}/10 · Фото ${photo ? `${photo.score}/10` : '—'}`;
   // Є історія — зміна ціни вже показана в блоці фактів
   if (!priceTrail(history) && row.price_changed && row.price_prev !== null && row.price !== null && row.price < row.price_prev) {
     scores += ` · 🔻 ${row.price_prev} → ${row.price} €`;
@@ -169,9 +185,11 @@ export function buildCaption(row: ListingRow, text: TextResult, photo: PhotoResu
   const list = (icon: string, items: string[]) => (items.length ? items.map((i) => `${icon} ${i}`).join('\n') : null);
   const build = (withSummary: boolean, items: number) =>
     [
+      head,
       facts,
       withSummary ? `📝 ${text.summary_uk}` : null,
-      [list('✅', pros.slice(0, items)), list('⚠️', cons.slice(0, items))].filter(Boolean).join('\n') || null,
+      // У відхиленого `reasons` — упереміш плюси й причини відмови, тож без ✅
+      [list(text.verdict === 'no' ? '•' : '✅', pros.slice(0, items)), list('⚠️', cons.slice(0, items))].filter(Boolean).join('\n') || null,
       scores,
       row.url,
     ]
@@ -183,7 +201,8 @@ export function buildCaption(row: ListingRow, text: TextResult, photo: PhotoResu
     const c = build(withSummary, items);
     if (c.length <= CAPTION_LIMIT) return c;
   }
-  return `${short(facts, CAPTION_LIMIT - row.url.length - 2)}\n\n${row.url}`;
+  const top = head ? `${head}\n\n` : '';
+  return `${top}${short(facts, CAPTION_LIMIT - top.length - row.url.length - 2)}\n\n${row.url}`;
 }
 
 /** Номери найкращих фото від Claude → шляхи до файлів (до 5 шт.). */
@@ -199,7 +218,8 @@ export class TelegramNotifier implements Notifier {
   /** До якого часу Telegram просив нічого не слати (retry_after) — спільно для всієї черги. */
   private pausedUntil = 0;
 
-  constructor(private token: string, private chatId: string) {}
+  /** `onMigrate` — група стала супергрупою: новий ID треба запам'ятати, старий більше не діє. */
+  constructor(private token: string, private chatId: string, private onMigrate?: (newId: string) => void) {}
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
     const run = this.queue.then(task);
@@ -216,13 +236,12 @@ export class TelegramNotifier implements Notifier {
         if (flooded > MAX_FLOOD_WAIT_MS) throw new Error(`Telegram ${method}: 429, просить зачекати ще ${Math.ceil(pause / 1000)} с`);
         await sleep(pause);
       }
-      const isForm = body instanceof FormData;
       let res: Response;
       try {
         res = await fetch(`https://api.telegram.org/bot${this.token}/${method}`, {
           method: 'POST',
-          body: isForm ? body : JSON.stringify(body),
-          headers: isForm ? undefined : { 'Content-Type': 'application/json' },
+          body: body instanceof FormData ? body : JSON.stringify(body),
+          headers: body instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
           signal: AbortSignal.timeout(60_000),
         });
       } catch (err) {
@@ -233,8 +252,26 @@ export class TelegramNotifier implements Notifier {
         }
         throw err;
       }
-      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; result?: unknown; description?: string; parameters?: { retry_after?: number } };
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; result?: unknown; description?: string; parameters?: { retry_after?: number; migrate_to_chat_id?: number } };
       if (json.ok) return json.result;
+      const migrated = json.parameters?.migrate_to_chat_id;
+      if (migrated && String(migrated) !== this.chatId) {
+        this.chatId = String(migrated);
+        this.onMigrate?.(this.chatId);
+      }
+      const sentTo = body instanceof FormData ? body.get('chat_id') : body.chat_id;
+      if (migrated && sentTo !== this.chatId) {
+        // Повідомлення, на яке відповідаємо, лишилось у старій групі — у новій цей номер нічого не означає
+        if (body instanceof FormData) {
+          body.set('chat_id', this.chatId);
+          body.delete('reply_parameters');
+        } else {
+          const { reply_parameters: _, ...rest } = body;
+          body = { ...rest, chat_id: this.chatId };
+        }
+        attempt--;
+        continue;
+      }
       if (res.status === 429) {
         // Не вина повідомлення: спробу не рахуємо, пауза діє і для наступних у черзі
         this.pausedUntil = Date.now() + ((json.parameters?.retry_after ?? 5) + 1) * 1000;
@@ -249,9 +286,21 @@ export class TelegramNotifier implements Notifier {
     }
   }
 
-  async sendListing(caption: string, photoPaths: string[], vote?: VoteTarget) {
+  async sendListing(caption: string, photoPaths: string[], vote?: VoteTarget, replyTo?: number) {
+    const buttons = vote && Buffer.byteLength(`v:-1:${vote.key}`) <= 64 ? vote : undefined;
+    if (photoPaths.length === 0) {
+      // Порожній альбом Telegram не приймає; звичайне повідомлення може мати кнопки саме
+      await this.enqueue(() =>
+        this.send('sendMessage', {
+          chat_id: this.chatId, text: caption, disable_web_page_preview: true,
+          ...(buttons ? { reply_markup: voteKeyboard(buttons.key) } : {}), ...(replyTo ? { reply_parameters: replyParams(replyTo) } : {}),
+        }),
+      );
+      return;
+    }
     const form = new FormData();
     form.append('chat_id', this.chatId);
+    if (replyTo) form.append('reply_parameters', JSON.stringify(replyParams(replyTo)));
     const media = photoPaths.map((p, i) => {
       form.append(`p${i}`, new Blob([readFileSync(p)], { type: 'image/jpeg' }), `p${i}.jpg`);
       return { type: 'photo', media: `attach://p${i}`, ...(i === 0 ? { caption } : {}) };
@@ -260,7 +309,7 @@ export class TelegramNotifier implements Notifier {
     // Альбом і його кнопки — одне завдання черги: інакше між ними встали б альбоми інших оголошень
     await this.enqueue(async () => {
       const album = (await this.send('sendMediaGroup', form)) as { message_id?: number }[] | undefined;
-      if (vote && Buffer.byteLength(`v:-1:${vote.key}`) <= 64) await this.sendButtons(vote, album?.[0]?.message_id);
+      if (buttons) await this.sendButtons(buttons, album?.[0]?.message_id);
     });
   }
 
@@ -277,10 +326,11 @@ export class TelegramNotifier implements Notifier {
     }
   }
 
-  async sendMessage(text: string, opts: { html?: boolean } = {}) {
+  async sendMessage(text: string, opts: { html?: boolean; replyTo?: number } = {}) {
     await this.enqueue(() =>
       this.send('sendMessage', {
         chat_id: this.chatId, text, disable_web_page_preview: true, ...(opts.html ? { parse_mode: 'HTML' } : {}),
+        ...(opts.replyTo ? { reply_parameters: replyParams(opts.replyTo) } : {}),
       }),
     );
   }

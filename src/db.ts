@@ -43,6 +43,8 @@ export interface ListingRow {
   notified_at: string | null;
   /** 1 — «немає фото» вже раз перевіряли знову, бо в пошуку з'явилась мініатюра. */
   photo_retry: number;
+  /** 1 — додано за посиланням із чату, а не з пошуку. */
+  requested: number;
 }
 
 export interface PricePoint {
@@ -66,6 +68,19 @@ export interface VoteRow {
   summary: string | null;
   /** JSON з extracted (поверх, парковка, район…) — без цього після видалення оголошення не видно, що саме оцінили. */
   facts: string | null;
+}
+
+/** Посилання з чату, яке чекає на перевірку (src/links.ts). */
+export interface LinkRequest {
+  source: string;
+  id: string;
+  message_id: number;
+  url: string;
+  at: string;
+  attempts: number;
+  next_at: string;
+  /** 1 — про затримку вже повідомили. */
+  warned: number;
 }
 
 /** Скільки пам'ятати видалені оголошення: та сама квартира, здана знову через кілька місяців, — уже новина. */
@@ -107,6 +122,7 @@ export class Db {
         notified_at TEXT,
         city TEXT NOT NULL DEFAULT 'Poprad',
         photo_retry INTEGER NOT NULL DEFAULT 0,
+        requested INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (source, id)
       );
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -142,6 +158,17 @@ export class Db {
         removed_at TEXT NOT NULL,
         PRIMARY KEY (source, id)
       );
+      CREATE TABLE IF NOT EXISTS link_requests (
+        source TEXT NOT NULL,
+        id TEXT NOT NULL,
+        message_id INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        at TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_at TEXT NOT NULL,
+        warned INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (source, id, message_id)
+      );
       CREATE TABLE IF NOT EXISTS feedback (
         source TEXT NOT NULL,
         id TEXT NOT NULL,
@@ -163,6 +190,7 @@ export class Db {
     // (SwiftBar і heartbeat рахують запуски лише свого міста — тому city є і в runs)
     for (const table of ['listings', 'runs']) this.addColumn(table, 'city', `TEXT NOT NULL DEFAULT '${DEFAULT_CITY.name}'`);
     this.addColumn('listings', 'photo_retry', 'INTEGER NOT NULL DEFAULT 0');
+    this.addColumn('listings', 'requested', 'INTEGER NOT NULL DEFAULT 0');
     if (this.addColumn('feedback', 'facts', 'TEXT')) this.fillVoteFacts();
   }
 
@@ -174,11 +202,14 @@ export class Db {
     return true;
   }
 
-  /** Чи ще не було жодного оголошення з цього джерела (у цьому місті, якщо задано). */
+  /**
+   * Чи ще не було жодного оголошення з пошуку цього джерела (у цьому місті, якщо задано). Додані за посиланням не рахуються:
+   * інакше одне посилання скасувало б FIRST_RUN_LIMIT і перший прогін аналізував би весь пошук.
+   */
   isEmpty(source: string, city?: string): boolean {
     const row = (city === undefined
-      ? this.db.prepare('SELECT COUNT(*) AS n FROM listings WHERE source = ?').get(source)
-      : this.db.prepare('SELECT COUNT(*) AS n FROM listings WHERE source = ? AND city = ?').get(source, city)) as { n: number };
+      ? this.db.prepare('SELECT COUNT(*) AS n FROM listings WHERE source = ? AND requested = 0').get(source)
+      : this.db.prepare('SELECT COUNT(*) AS n FROM listings WHERE source = ? AND city = ? AND requested = 0').get(source, city)) as { n: number };
     return row.n === 0;
   }
 
@@ -188,14 +219,14 @@ export class Db {
       | undefined;
   }
 
-  insertSummary(s: ListingSummary, status: Status, city: string = DEFAULT_CITY.name) {
+  insertSummary(s: ListingSummary, status: Status, city: string = DEFAULT_CITY.name, { requested = false } = {}) {
     const ts = now();
     this.db
       .prepare(
-        `INSERT INTO listings (source, id, city, url, title, price, price_text, location, posted_date, first_seen, last_seen, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO listings (source, id, city, url, title, price, price_text, location, posted_date, first_seen, last_seen, status, requested)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(s.source, s.id, city, s.url, s.title, s.price, s.priceText, s.location, s.date, ts, ts, status);
+      .run(s.source, s.id, city, s.url, s.title, s.price, s.priceText, s.location, s.date, ts, ts, status, requested ? 1 : 0);
   }
 
   /** Оновлює last_seen; якщо ціна змінилась — повертає оголошення в обробку. */
@@ -394,6 +425,33 @@ export class Db {
   private fillVoteFacts() {
     this.db.exec(`UPDATE feedback SET facts = (SELECT json_extract(l.text_result_json, '$.extracted') FROM listings l
       WHERE l.source = feedback.source AND l.id = feedback.id) WHERE facts IS NULL`);
+  }
+
+  /** Повторний виклик (Telegram віддав те саме повідомлення ще раз) нічого не змінює. */
+  addLink(source: string, id: string, url: string, messageId: number) {
+    this.db
+      .prepare('INSERT OR IGNORE INTO link_requests (source, id, message_id, url, at, next_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(source, id, messageId, url, now(), now());
+  }
+
+  /** Посилання, які пора перевірити, у порядку надходження. */
+  dueLinks(): LinkRequest[] {
+    return this.db.prepare('SELECT * FROM link_requests WHERE next_at <= ? ORDER BY at, rowid').all(now()) as unknown as LinkRequest[];
+  }
+
+  /** Наступна спроба через `ms`. `req.attempts` — кількість спроб до цієї. */
+  postponeLink(req: LinkRequest, ms: number, { countAttempt }: { countAttempt: boolean }) {
+    this.db
+      .prepare('UPDATE link_requests SET next_at = ?, attempts = ? WHERE source = ? AND id = ? AND message_id = ?')
+      .run(new Date(Date.now() + ms).toISOString(), req.attempts + (countAttempt ? 1 : 0), req.source, req.id, req.message_id);
+  }
+
+  markLinkWarned(req: LinkRequest) {
+    this.db.prepare('UPDATE link_requests SET warned = 1 WHERE source = ? AND id = ? AND message_id = ?').run(req.source, req.id, req.message_id);
+  }
+
+  finishLink(req: LinkRequest) {
+    this.db.prepare('DELETE FROM link_requests WHERE source = ? AND id = ? AND message_id = ?').run(req.source, req.id, req.message_id);
   }
 
   votes(): VoteRow[] {

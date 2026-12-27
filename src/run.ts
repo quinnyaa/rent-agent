@@ -7,8 +7,10 @@ import { claudeAuthFailed, claudeSucceeded, pinSonnet } from './claude.ts';
 import { AUTH_HINT } from './problems.ts';
 import { Db } from './db.ts';
 import { envInt, intSetting } from './env.ts';
-import { collectFeedback, telegramApi } from './feedback.ts';
-import { acquireLock } from './lock.ts';
+import { collectFeedback, currentChatId, rememberChatId, telegramApi } from './feedback.ts';
+import { sleep } from './http.ts';
+import { LinkChecker, linkOptions, linksLock } from './links.ts';
+import { acquireLock, isLocked } from './lock.ts';
 import { actualModelsLine, log, Runner } from './runner.ts';
 import { DEFAULT_BUDGET, describeChoice, readSettingsFile, resolveBudget, resolveCityKey, resolveEfforts, resolveModels, resolveSonnetId, settingsFile } from './settings.ts';
 import { sources, sourcesFor } from './sources/index.ts';
@@ -102,13 +104,37 @@ async function pollFeedback(db: Db, token: string | undefined, chatId: string | 
   const release = acquireLock(join(DATA_DIR, 'feedback.lock'));
   if (!release) return;
   try {
-    const n = await collectFeedback(telegramApi(token), db, chatId);
+    const n = await collectFeedback(telegramApi(token), db, currentChatId(db, chatId));
     if (n) log(`нових оцінок 👍/👎: ${n}`);
   } catch (err) {
     log(`оцінки 👍/👎 не забрано: ${(err as Error).message}`);
   } finally {
     release();
   }
+}
+
+/** Посилання з чату, які чекали на цей прогін. Помилка тут на сам прогін не впливає. */
+async function checkLinks(db: Db, notifier: Notifier) {
+  if (DRY_RUN || !(notifier instanceof TelegramNotifier)) return;
+  const release = acquireLock(linksLock(DATA_DIR));
+  if (!release) return;
+  try {
+    await new LinkChecker(db, notifier, linkOptions(DATA_DIR, SHORTLIST, log)).drain(() => true);
+  } catch (err) {
+    log(`посилання з чату: ${(err as Error).message}`);
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Посилання з чату перевіряє окремий процес (feedback-cli.ts); запити до сайтів мають іти по одному, тож чекаємо, доки він
+ * закінчить поточне. Нових він не почне: бачить наш run.lock.
+ */
+async function waitForLinks() {
+  const until = Date.now() + 15 * 60_000;
+  if (isLocked(linksLock(DATA_DIR))) log('чекаю, поки перевіряється посилання з чату');
+  while (isLocked(linksLock(DATA_DIR)) && Date.now() < until) await sleep(2000);
 }
 
 async function main() {
@@ -127,11 +153,12 @@ async function main() {
     });
   }
 
+  await waitForLinks();
   const db = new Db(join(DATA_DIR, 'rent.db'));
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
   if (!DRY_RUN && (!token || !chatId)) log('УВАГА: TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID не задано — вивід у консоль');
-  const notifier: Notifier = !DRY_RUN && token && chatId ? new TelegramNotifier(token, chatId) : new ConsoleNotifier();
+  const notifier: Notifier = !DRY_RUN && token && chatId ? new TelegramNotifier(token, currentChatId(db, chatId), (id) => rememberChatId(db, chatId, id)) : new ConsoleNotifier();
   const runner = new Runner(db, notifier, {
     city: CITY, sources, dataDir: DATA_DIR, shortlist: SHORTLIST, dryRun: DRY_RUN, digest: DIGEST, recheck: RECHECK,
     models: MODELS, efforts: EFFORTS, photoScoreMin: PHOTO_SCORE_MIN, notifyScoreMin: NOTIFY_SCORE_MIN, topPriceMax: TOP_PRICE_MAX, budget: BUDGET, firstRunLimit: FIRST_RUN_LIMIT, heartbeatHour: HEARTBEAT_HOUR,
@@ -157,6 +184,7 @@ async function main() {
   try {
     if (!DRY_RUN) db.forgetOldRemoved();
     await pollFeedback(db, token, chatId);
+    await checkLinks(db, notifier);
     await runner.resendUnsent();
     const left = await runner.processAll(sourcesFor(CITY), LIMIT, BACKLOG);
     if (SYNC || autoSync) await runner.sync();
@@ -176,6 +204,7 @@ async function main() {
     if (runner.telegramFailed) runner.errors.push(`Telegram: не надіслано ${runner.telegramFailed}`);
     if (!DIGEST) await runner.heartbeat();
     await pollFeedback(db, token, chatId);
+    await checkLinks(db, notifier);
   } catch (err) {
     fatal = err as Error;
     log(`ФАТАЛЬНА ПОМИЛКА: ${fatal.stack ?? fatal.message}`);

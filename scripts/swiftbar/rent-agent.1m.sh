@@ -6,7 +6,7 @@
 #
 # Плагін SwiftBar: значок у рядку меню + меню керування. Оновлюється раз на хвилину (1m у назві).
 # Встановлюється як symlink у папку плагінів SwiftBar, тому шлях до репозиторію береться з readlink.
-# Сам плагін у мережу не ходить (натискання 👍/👎 забирає scripts/feedback.sh у фоні); SwiftBar дає мінімальне оточення, тому всі шляхи абсолютні.
+# Сам плагін у мережу не ходить (натискання 👍/👎 і посилання з чату забирає scripts/feedback.sh у фоні); SwiftBar дає мінімальне оточення, тому всі шляхи абсолютні.
 set -u
 
 SRC="${BASH_SOURCE[0]}"
@@ -39,14 +39,12 @@ if [ -f "$LOCK" ]; then
   [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null && RUNNING=1
 fi
 
-# --- Оцінки 👍/👎 ---
+# --- Оцінки 👍/👎 і посилання на оголошення з чату ---
 # Telegram тримає натискання лише добу, а прогони бувають раз на кілька днів — тому забираємо щохвилини, у фоні.
-# Лише якщо кнопки надсилались за останні 30 днів; паралельні запуски розводить data/feedback.lock.
+# Завжди: посилання можуть кинути будь-коли. Паралельні запуски розводять data/feedback.lock і data/links.lock.
 if [ -s "$DB" ]; then
-  BTN="$(/usr/bin/sqlite3 -cmd '.timeout 300' "$DB" \
-    "SELECT 1 FROM meta WHERE key = 'feedback:last_button' AND julianday('now') - julianday(value) < 30" 2>/dev/null)"
   # Вивід перенаправлено повністю: SwiftBar чекає, доки хтось тримає stdout плагіна
-  if [ "$BTN" = "1" ]; then /usr/bin/nohup /bin/bash "$REPO/scripts/feedback.sh" </dev/null >/dev/null 2>&1 & fi
+  /usr/bin/nohup /bin/bash "$REPO/scripts/feedback.sh" </dev/null >/dev/null 2>&1 &
 fi
 
 # --- Стан launchd ---

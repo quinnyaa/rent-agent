@@ -359,6 +359,14 @@ Listings that no longer open on the site are deleted from the database together 
   hint (`prompts/taste.md`): it may shift the score by one point, never the verdict. The summary then also reminds you to
   refine `criteria.md`; `npm run feedback` prints what you liked and disliked, with the facts about each apartment. Telegram keeps a press for 24 hours: the menu-bar plugin collects them every minute while the Mac is
   awake, and every run collects them too.
+- **Send a link, get a verdict.** Post a listing link from `reality.bazos.sk`, `nehnutelnosti.sk` or `zoznamrealit.sk` in the chat:
+  the bot reacts with 👀 and replies with the usual message. If the listing is already in the database, the stored result is
+  used (photos are assessed if they had not been); otherwise the page, text and photos are analyzed from scratch.
+  You always get an answer: a listing that doesn't fit starts with `❌ Не за критеріями` and the reasons. The city (and its budget) is taken
+  from the listing's location, or the selected city if it isn't a known one. The menu-bar plugin picks links up within about a
+  minute while the Mac is awake; without the plugin they wait for the next run. During a run a new listing waits until the run
+  ends. If the Claude limit is used up, the bot says so and retries for up to a day. In a group the bot must be an
+  administrator (or have privacy mode turned off in @BotFather), otherwise Telegram doesn't show it the messages.
 - **🤖 AI photos.** If photos look AI-generated or have furniture drawn in, the message, the list and the top say so. The
   listing is not rejected for it.
 - **One list of weaker matches** (text score below `NOTIFY_SCORE_MIN`) instead of a message for each.

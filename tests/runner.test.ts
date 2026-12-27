@@ -63,6 +63,7 @@ let aliveCalls: string[];
 const source = (cards: ListingSummary[], over: Partial<SourceAdapter> = {}): SourceAdapter => ({
   name: 'bazos',
   fetchSearch: async () => cards,
+  parseLink: () => null,
   fetchListing: async (s) => detail(s),
   isAlive: async (url) => {
     const id = url.match(/inzerat\/(\w+)\//)![1];
