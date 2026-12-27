@@ -336,6 +336,14 @@ describe('lock, пауза, Telegram API', () => {
       other.kill();
     }
   });
+  it('у файлі від минулого завантаження — власний PID: бот не чекає сам на себе', () => {
+    const path = join(dataDir, 'feedback.lock');
+    writeFileSync(path, String(process.pid));
+    expect(isLocked(path)).toBe(true);
+    utimesSync(path, new Date(Date.now() - 3600_000), new Date(Date.now() - 3600_000));
+    expect(isLocked(path)).toBe(false);
+    expect(acquireLock(path)).not.toBeNull();
+  });
   it('пауза росте до хвилини; 429 — скільки просить Telegram; хибний токен — рідко', () => {
     expect([1, 2, 3, 10].map((n) => backoffMs(new Error('fetch failed'), n))).toEqual([2000, 4000, 8000, 60_000]);
     expect(backoffMs(new TelegramError('', 429, 9), 1)).toBe(10_000);

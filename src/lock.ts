@@ -20,7 +20,6 @@ const START_SLACK_MS = 5000;
  */
 function holds(path: string, pid: number): boolean {
   if (!pid || !isAlive(pid)) return false;
-  if (pid === process.pid) return true;
   try {
     // UTC з обох боків: часовий пояс Mac міг змінитись, поки процес працює
     const started = Date.parse(`${execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf-8', env: { LC_ALL: 'C', TZ: 'UTC' } }).trim()} UTC`);
