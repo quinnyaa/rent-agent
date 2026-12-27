@@ -436,7 +436,7 @@ export function splitMessage(html: string): string[] {
   return parts;
 }
 
-const TOP_LEGEND = '♨️ підлогове · 🍽 посудомийка · 🧺 пральна · 🌿 балкон · 🚗 паркування · ⭐ вимоги/фото · NEW — вперше в топі';
+const TOP_LEGEND = '♨️ підлогове · 🍽 посудомийка · 🧺 пральна · 🌿 балкон · 🚗 паркування · ⭐ вимоги/фото';
 
 /** Один рядок топу чи списку: посилання в заголовку, під ним ціна, меблі, значки й оцінки, далі заїзд і застава. */
 function listEntry({ row, text, photo, history }: RankedListing, n: number, isNew = false): string {
@@ -492,10 +492,22 @@ export function formatWeakList(items: RankedListing[], min: number, city: string
  * Топ спільний для всіх сайтів; назва сайту — у рядку кожної квартири.
  */
 export const topKey = (row: ListingRow) => `${row.source}:${row.id}`;
-export function formatTop(items: RankedListing[], seenIds?: Set<string>, opts: { city?: string; priceMax?: number } = {}): string {
+export interface TopOptions {
+  city?: string;
+  priceMax?: number;
+  /** Топ на вимогу: момент прогону, за яким його складено («27.12 15:43»). */
+  asOf?: string;
+  /** Скільки місць було на попередній сторінці. */
+  offset?: number;
+}
+export function formatTop(items: RankedListing[], seenIds?: Set<string>, opts: TopOptions = {}): string {
   if (items.length === 0) return '';
-  const entries = items.map((item, i) => listEntry(item, i + 1, seenIds !== undefined && !seenIds.has(topKey(item.row))));
+  const offset = opts.offset ?? 0;
+  const entries = items.map((item, i) => listEntry(item, offset + i + 1, seenIds !== undefined && !seenIds.has(topKey(item.row))));
   const upTo = opts.priceMax !== undefined && Number.isFinite(opts.priceMax) ? `до ${opts.priceMax} €` : undefined;
   const scope = [opts.city, upTo].filter(Boolean).map((p) => ` · ${escapeHtml(p!)}`).join('');
-  return `🏆 <b>Топ-${items.length} зараз${scope}</b> (за вимогами і фото, без ціни)\n<i>${TOP_LEGEND}</i>\n\n${entries.join('\n\n')}`;
+  const title = opts.asOf === undefined
+    ? `🏆 <b>Топ-${items.length} зараз${scope}</b>`
+    : `🏆 <b>${offset ? `Топ, місця ${offset + 1}–${offset + items.length}` : `Топ-${items.length}`}${scope}</b> · станом на ${escapeHtml(opts.asOf)}`;
+  return `${title} (за вимогами і фото, без ціни)\n<i>${TOP_LEGEND}${opts.asOf === undefined ? ' · NEW — вперше в топі' : ''}</i>\n\n${entries.join('\n\n')}`;
 }

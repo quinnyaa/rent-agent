@@ -7,15 +7,16 @@ import { claudeAuthFailed, claudeSucceeded, pinSonnet } from './claude.ts';
 import { AUTH_HINT } from './problems.ts';
 import { Db } from './db.ts';
 import { envInt, intSetting } from './env.ts';
-import { collectFeedback, currentChatId, rememberChatId, telegramApi } from './feedback.ts';
 import { sleep } from './http.ts';
 import { LinkChecker, linkOptions, linksLock } from './links.ts';
 import { acquireLock, isLocked } from './lock.ts';
 import { actualModelsLine, log, Runner } from './runner.ts';
-import { DEFAULT_BUDGET, describeChoice, readSettingsFile, resolveBudget, resolveCityKey, resolveEfforts, resolveModels, resolveSonnetId, settingsFile } from './settings.ts';
+import { describeChoice, readSettingsFile, resolveBudget, resolveCityKey, resolveEfforts, resolveModels, resolveSonnetId, resolveTopPrice, settingsFile } from './settings.ts';
 import { sources, sourcesFor } from './sources/index.ts';
 import { syncDue } from './sync.ts';
+import { currentChatId, rememberChatId, telegramApi } from './telegram-api.ts';
 import { ConsoleNotifier, TelegramNotifier, type Notifier } from './telegram.ts';
+import { collectUpdates, updateContext } from './updates.ts';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const DATA_DIR = process.env.DATA_DIR || join(ROOT, 'data');
@@ -90,24 +91,24 @@ const CITY = BUDGET === undefined ? BASE_CITY : withBudget(BASE_CITY, BUDGET);
 const PHOTO_SCORE_MIN = envInt('PHOTO_SCORE_MIN', 5, 1, 10);
 /** Підхожі з оцінкою тексту, нижчою за цю, йдуть одним списком; 1 — усі окремо. */
 const NOTIFY_SCORE_MIN = envInt('NOTIFY_SCORE_MIN', 7, 1, 10);
-/** Топ — лише до цієї місячної суми (з енергіями, якщо вони відомі): env > бюджет міста > 800. */
-const TOP_PRICE_MAX = envInt('TOP_PRICE_MAX', BUDGET ?? DEFAULT_BUDGET, 1, 100_000);
+const TOP_PRICE_MAX = resolveTopPrice(BUDGET);
 if (BUDGET !== undefined && TOP_PRICE_MAX !== BUDGET) {
   console.warn(`TOP_PRICE_MAX=${TOP_PRICE_MAX} з оточення/.env перекриває в топі бюджет ${BUDGET} € (вибір у плагіні)`);
 }
 const FIRST_RUN_LIMIT = envInt('FIRST_RUN_LIMIT', 40, 0, 100_000);
 const HEARTBEAT_HOUR = envInt('HEARTBEAT_HOUR', 20, 0, 23);
 
-/** Натискання 👍/👎: плагін забирає їх щохвилини, але без нього це робить прогін. Збій ні на що не впливає. */
-async function pollFeedback(db: Db, token: string | undefined, chatId: string | undefined) {
-  if (DRY_RUN || !token || !chatId) return;
+/** Оновлення з чату зазвичай забирає бот (він тримає feedback.lock) або плагін; без них це робить прогін. Збій ні на що не впливає. */
+async function pollChat(db: Db, token: string | undefined) {
+  const ctx = !DRY_RUN && token ? updateContext(telegramApi(token), db, { root: ROOT, dataDir: DATA_DIR, log }) : null;
+  if (!ctx) return;
   const release = acquireLock(join(DATA_DIR, 'feedback.lock'));
   if (!release) return;
   try {
-    const n = await collectFeedback(telegramApi(token), db, currentChatId(db, chatId));
-    if (n) log(`нових оцінок 👍/👎: ${n}`);
+    const { votes } = await collectUpdates(ctx);
+    if (votes) log(`нових оцінок 👍/👎: ${votes}`);
   } catch (err) {
-    log(`оцінки 👍/👎 не забрано: ${(err as Error).message}`);
+    log(`оновлення з чату не забрано: ${(err as Error).message}`);
   } finally {
     release();
   }
@@ -183,7 +184,7 @@ async function main() {
   let fatal: Error | undefined;
   try {
     if (!DRY_RUN) db.forgetOldRemoved();
-    await pollFeedback(db, token, chatId);
+    await pollChat(db, token);
     await checkLinks(db, notifier);
     await runner.resendUnsent();
     const left = await runner.processAll(sourcesFor(CITY), LIMIT, BACKLOG);
@@ -203,7 +204,7 @@ async function main() {
     for (const [reason, n] of runner.problems) runner.errors.push(`${reason} ×${n}`);
     if (runner.telegramFailed) runner.errors.push(`Telegram: не надіслано ${runner.telegramFailed}`);
     if (!DIGEST) await runner.heartbeat();
-    await pollFeedback(db, token, chatId);
+    await pollChat(db, token);
     await checkLinks(db, notifier);
   } catch (err) {
     fatal = err as Error;

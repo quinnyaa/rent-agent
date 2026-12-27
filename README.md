@@ -34,6 +34,7 @@ against your own requirements, and sends the ones that fit to Telegram.
 - [Make it yours](#make-it-yours)
 - [Running](#running)
 - [Run it on a schedule (launchd)](#run-it-on-a-schedule-launchd)
+- [Telegram bot menu](#telegram-bot-menu)
 - [Menu-bar icon (SwiftBar)](#menu-bar-icon-swiftbar)
 - [How it works](#how-it-works)
 - [What you get in Telegram](#what-you-get-in-telegram)
@@ -66,14 +67,15 @@ If the trial run prints verdicts for three listings, everything works. Then:
 ```bash
 npm run once               # a real run: sends matches to Telegram
 npm run schedule:install   # run automatically every 60 minutes
+npm run bot -- install     # optional: control everything from the Telegram chat
 ```
 
 **Setting up the Telegram bot**
 
 1. Talk to [@BotFather](https://t.me/BotFather), send `/newbot`, and copy the token into `TELEGRAM_BOT_TOKEN`.
-2. Send any message to your new bot.
+2. Open your new bot, press **Start** and send it any message.
 3. Open `https://api.telegram.org/bot<TOKEN>/getUpdates` in a browser and copy `message.chat.id` into
-   `TELEGRAM_CHAT_ID`. (For a group: add the bot to the group, write something there, and use the group's negative id.)
+   `TELEGRAM_CHAT_ID`. (For a group: add the bot to the group, write something there, and use the group's negative id. The [bot menu](#telegram-bot-menu) works only in a private chat.)
 
 **About the first run.** A search can return 150+ listings. On the first run only the newest `FIRST_RUN_LIMIT` (40) are
 analyzed; the rest are marked `skipped_initial`, so you are not flooded and your subscription limit is not burned at once.
@@ -86,7 +88,8 @@ From then on only new listings and listings whose price changed are analyzed. Th
 | Variable | Default | Meaning |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | — | Bot token from @BotFather |
-| `TELEGRAM_CHAT_ID` | — | Chat to send to (see above) |
+| `TELEGRAM_CHAT_ID` | — | Chat to send to (see above). A private chat also enables the [bot menu](#telegram-bot-menu) |
+| `TELEGRAM_OLD_CHAT_ID` | — | The previous group, if you moved to a private chat: your own 👍/👎 under old listings there still count. Nothing is sent to it |
 | `CLAUDE_MODEL` | — | Pins the **photo** model and overrides the menu-bar choice — leave it unset unless you want that (see [Models](#models)) |
 | `CLAUDE_TEXT_MODEL` | — | Same for the **text** model |
 | `CLAUDE_TEXT_EFFORT`, `CLAUDE_PHOTO_EFFORT` | — | Pin the effort level the same way |
@@ -285,6 +288,29 @@ not be checked → kept. Sync is skipped if the search itself failed.
   never happened).
 - **Manually any time:** `npm run sync`, `npm run schedule:sync`, or the menu-bar button.
 
+## Telegram bot menu
+
+A small always-on process answers in your private chat with the bot, so you can do from the phone what the menu-bar icon does:
+
+```bash
+npm run bot -- install     # install and start (launchd job com.rentagent.bot, restarts itself)
+npm run bot -- restart     # needed after changing the code or .env
+npm run bot -- status
+npm run bot -- stop        # survives reboots; restart brings it back
+npm run bot -- uninstall
+```
+
+- **🏆 Top** (`/top`) — pick a city, get its top 10 and then places 11–20. It is built from the database as of the city's last complete
+  run, within that city's budget; the sites are not contacted.
+- **📊 Status** (`/status`) — the same information as in the menu bar, plus today's log and `shortlist.md` as files.
+- **▶️ Run** (`/run`, `/sync`) — start a run or a site sync. A run keeps going even if the bot is restarted.
+- **⚙️ Settings** (`/settings`) — city, budget (presets or any amount), schedule, models and effort. The schedule can't be changed during a run.
+
+The bot replies only while the Mac is awake; presses made while it sleeps are handled after wake-up (Telegram keeps them for 24 hours),
+including **Run**. The menu needs `TELEGRAM_CHAT_ID` to be your private chat and ignores everyone else. Logging in to Claude is not
+possible from the chat, because it opens a browser on the Mac. The bot and the menu-bar icon work side by side; without the
+bot, the menu-bar plugin and the runs still collect votes, links and menu presses, only more slowly. Log: `data/logs/bot.log`.
+
 ## Menu-bar icon (SwiftBar)
 
 ```bash
@@ -357,14 +383,14 @@ Listings that no longer open on the site are deleted from the database together 
 - **👍 / 👎 buttons** in a short reply under each of those messages (Telegram albums cannot carry buttons). Votes never filter
   anything. Once there are 20 rated apartments with at least 5 of each kind, the most recent ones are shown to the model as a
   hint (`prompts/taste.md`): it may shift the score by one point, never the verdict. The summary then also reminds you to
-  refine `criteria.md`; `npm run feedback` prints what you liked and disliked, with the facts about each apartment. Telegram keeps a press for 24 hours: the menu-bar plugin collects them every minute while the Mac is
-  awake, and every run collects them too.
+  refine `criteria.md`; `npm run feedback` prints what you liked and disliked, with the facts about each apartment. Telegram keeps a press for 24 hours: the [bot](#telegram-bot-menu) handles it at once while the Mac is
+  awake; without the bot, the menu-bar plugin collects presses every minute, and every run does too.
 - **Send a link, get a verdict.** Post a listing link from `reality.bazos.sk`, `nehnutelnosti.sk` or `zoznamrealit.sk` in the chat:
   the bot reacts with 👀 and replies with the usual message. If the listing is already in the database, the stored result is
   used (photos are assessed if they had not been); otherwise the page, text and photos are analyzed from scratch.
   You always get an answer: a listing that doesn't fit starts with `❌ Не за критеріями` and the reasons. The city (and its budget) is taken
-  from the listing's location, or the selected city if it isn't a known one. The menu-bar plugin picks links up within about a
-  minute while the Mac is awake; without the plugin they wait for the next run. During a run a new listing waits until the run
+  from the listing's location, or the selected city if it isn't a known one. The bot picks links up at once while the Mac is awake, the menu-bar plugin within about a
+  minute; without either they wait for the next run. During a run a new listing waits until the run
   ends. If the Claude limit is used up, the bot says so and retries for up to a day. In a group the bot must be an
   administrator (or have privacy mode turned off in @BotFather), otherwise Telegram doesn't show it the messages.
 - **🤖 AI photos.** If photos look AI-generated or have furniture drawn in, the message, the list and the top say so. The
@@ -388,6 +414,7 @@ Listings that no longer open on the site are deleted from the database together 
 | Listings stay `pending_analysis` | Usually the subscription limit; they are retried on the next run. The reason is in the Telegram summary and in `data/logs/` |
 | Nothing arrives in Telegram | Check `.env`; try `npm run once -- --dry-run --limit 3` and read the output |
 | The search returns 0 listings / the parser fails | The site (bazos, nehnutelnosti or zoznamrealit) may have changed its markup — see [Development](#development) |
+| The bot doesn't answer | The Mac may be asleep. Otherwise `npm run bot -- status`, `data/logs/bot.log`, and `bot.err.log` next to it for crashes |
 | A run seems stuck | The lock is released automatically when the process is dead; manually: `rm data/run.lock` |
 | You changed `criteria.md` and want old listings re-evaluated | Put them back in the queue (below) |
 

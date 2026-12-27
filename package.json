@@ -25,7 +25,8 @@
     "schedule:interval": "bash scripts/schedule.sh interval",
     "schedule:model": "bash scripts/schedule.sh model",
     "schedule:effort": "bash scripts/schedule.sh effort",
-    "schedule:budget": "bash scripts/schedule.sh budget"
+    "schedule:budget": "bash scripts/schedule.sh budget",
+    "bot": "bash scripts/schedule.sh bot"
   },
   "dependencies": {
     "cheerio": "^1.2.0",

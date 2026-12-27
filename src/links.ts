@@ -19,7 +19,7 @@ import { NO_PHOTOS, photoRejection, textRejection } from './verdict.ts';
 
 /**
  * Посилання, кинуті в чат: на кожне — повний результат (текст і фото), навіть якщо квартира не за критеріями.
- * Посилання збирає collectFeedback (feedback.ts) у чергу link_requests; тут вона обробляється.
+ * Посилання збирає updates.ts у чергу link_requests; тут вона обробляється.
  */
 export interface LinkOptions {
   sources: SourceAdapter[];

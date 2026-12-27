@@ -43,15 +43,22 @@ src/settings.ts         моделі й effort тексту/фото: data/setti
 src/env.ts              intSetting / envInt: цілі числа з env і аргументів у межах, сміття → типове значення з попередженням
 src/db.ts               SQLite: таблиці listings, runs, meta; статуси й переходи
 src/photos.ts           перші фото (до 15) → data/photos/<source>-<id>/01.jpg… (1024 px, для Telegram); encodeForModel → 768 px base64
+src/bot.ts              постійний процес бота (launchd com.rentagent.bot): long polling, тримає data/feedback.lock, запускає перевірку посилань
+src/updates.ts          ЄДИНИЙ обробник оновлень Telegram (оцінки, посилання, меню) для бота, плагіна й прогону; порядок offset
+src/menu.ts             клас Menu: команди, нижня клавіатура, inline-екрани, дії, топ на вимогу
+src/actions.ts          білий список дій → schedule.sh (`scheduleRunner`), чисте оточення дочірніх процесів, startLinkCheck
+src/status.ts           «📊 Стан» (те саме, що в плагіні), розбір `schedule.sh status`
+src/top.ts              topCandidates / pickTop: відбір і ранжування топу, спільні для прогону й бота
+src/telegram-api.ts     telegramApi (один виклик, TelegramError), backoffMs, ID чатів (currentChatId, resolveChats)
 src/telegram.ts         TelegramNotifier (одна черга, спільна пауза після 429) / ConsoleNotifier, buildCaption (≤1024 симв.: блок фактів factLines + плюси/мінуси), pickPhotos, rankTop, formatTop
 src/shortlist.ts        дописує підхожі в shortlist.md
 src/sync.ts             syncGone / syncLine: звірка (перевірка сторінок оголошень, яких немає в пошуку); syncDue — чи пора щодобовій автозвірці
-src/feedback.ts         getUpdates: оцінки 👍/👎 → таблиця feedback, посилання з чату → link_requests (offset у meta), звіт; feedback-cli.ts — `npm run feedback` і --quiet для плагіна
+src/feedback.ts         оцінки 👍/👎: приклади для промпта, нагадування, звіт; feedback-cli.ts — `npm run feedback`, а з --quiet — запасний збирач оновлень (плагін) і перевірка посилань
 src/links.ts            LinkChecker: відповідь на посилання з чату (з БД або повний аналіз), блок «Не за критеріями», повтори
 src/verdict.ts          textRejection / photoRejection: reject_reason, спільні для прогону й посилань
 src/dedup.ts            дублікати між сайтами (findTwin) і повторні публікації на тому ж (findRepost): та сама ціна + той самий текст (між сайтами — sameTextAcrossSites)
 src/problems.ts         describeProblem: коротка причина помилки для підсумку Telegram; AUTH_HINT
-src/lock.ts             data/run.lock з PID; застарілий lock знімається автоматично
+src/lock.ts             data/run.lock з PID; застарілий lock (процес помер або PID дістався молодшому процесу) знімається автоматично
 src/backfill-extras.ts  доаналіз старих raw_text → extracted.dishwasher/floor_heating/washing_machine/balcony/parking (npm run backfill:extras), вердикти не чіпає
 prompts/system.md       короткий системний промпт замість стандартного Claude Code
 prompts/text.md         шаблон аналізу тексту ({{criteria}}, {{description}}, … )
@@ -65,7 +72,8 @@ scripts/run.sh          обгортка прогону: PATH, RUN_TRIGGER (бе
 scripts/schedule.sh     керування launchd-агентом com.rentagent.poprad: interval 60|180|300|1440 (без позачергового прогону),
                         enable/disable/status/install/uninstall; run-now і sync — run.sh у фоні повз launchd (RUN_TRIGGER=manual);
                         model text|photo sonnet|opus|haiku і effort text|photo low…max|default — пишуть data/settings.env атомарно
-scripts/feedback.sh     забирає натискання 👍/👎 і посилання з чату; плагін запускає щохвилини у фоні (data/feedback.lock, data/links.lock)
+scripts/bot.sh          процес бота; керування — `schedule.sh bot install|restart|stop|status|uninstall`; лог data/logs/bot.log (до 1 МБ + .old)
+scripts/feedback.sh     перевіряє посилання з чату, а без бота ще й забирає оновлення; запускають плагін (щохвилини) і бот (data/feedback.lock, data/links.lock)
 scripts/claude-login.sh `claude auth login` для кнопки «Увійти в Claude…» у плагіні
 scripts/swiftbar/       плагін рядка меню; читає data/rent.db, data/run.lock, data/settings.env, data/schedule.loaded і логи;
                         підменю «Місто», «Бюджет», «Розклад», «Модель тексту», «Effort тексту», «Модель фото», «Effort фото»
@@ -147,6 +155,19 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
   рахується спробою (стеля очікування — 15 хв на повідомлення). `Runner` відправки не чекає (`background`), щоб паузи не
   гальмували аналіз; `settle()` — перед підсумком і закриттям БД. Тому `markNotified` діє лише на `matched`: поки
   повідомлення чекало, пошук міг повернути оголошення в `new` через нову ціну.
+- **Бот і getUpdates:** споживач завжди один — під `data/feedback.lock`. Бот тримає його весь час; плагін і прогін пропускають опитування,
+  коли lock зайнятий, і заступають, коли бота немає. Усі троє йдуть через `updates.ts` з однаковим `allowed_updates`: окремий збирач
+  зсунув би offset і з'їв чужі натискання. Offset — після кожного оновлення: **оцінки й посилання — спершу БД, потім offset; дії й сума
+  бюджету — спершу offset, потім виконання** (інакше падіння + KeepAlive повторювали б прогін). Незбережене оновлення — 3 спроби, далі пропуск.
+- **Меню — лише власнику:** чат особистий (`chats.owner`, ID чату = user id) **і** `from.id` збігається; решті — мовчання. `TELEGRAM_CHAT_ID`
+  групи → меню вимкнене, оцінки й посилання діють. `TELEGRAM_OLD_CHAT_ID` — попередня група (і її ID після міграції): звідти лише
+  оцінки власника, писати туди не можна.
+- **Дії з чату — лише `scheduleRunner`** (білий список, без shell); нова дія → рядок в `ALLOWED`. `budget … ask` не додавати — це вікно на Mac.
+  Розклад не змінюється, поки йде прогін: `schedule.sh disable` сам цього не перевіряє. Дочірні процеси — з `childEnv()`, не з `process.env`:
+  бот пам'ятає `.env` від свого старту. `detached` + `AbandonProcessGroup` — щоб прогін пережив бота (перевірено 2026-12-27).
+- **Після зміни коду чи `.env`** — `schedule.sh bot restart`: на відміну від прогонів, бот читає їх лише на старті (`settings.env` — щоразу).
+- **Топ на вимогу** — лише з БД, за `lastFullRun` міста (завершений, `seen > 0`, не перерваний); `top:seen` не пише, інакше в підсумку зникли б NEW.
+- `callback_data` меню — з префіксом `m:` (оцінки — `v:`), до 64 байтів; нову кнопку обійде тест «кожна кнопка кожного екрана».
 - **Група → супергрупа:** ID чату змінюється; `TelegramNotifier` бере новий із `migrate_to_chat_id`, повторює виклик і зберігає в
   `meta.telegram:chat:<старий>`. Чинний ID — лише через `currentChatId`, не напряму з env.
 - **Неповний пошук не мовчить:** зібрано < 90% заявленого або досягнуто MAX_PAGES → `warn` у `fetchSearch` (підсумок і
@@ -173,8 +194,8 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
 - **Межа топу** `TOP_PRICE_MAX` (env > бюджет міста > 800 €, вимога користувача): порівнюється показана в топі сума — з енергіями, якщо
   відома (`withinPrice`); невідома ціна проходить. На вердикт і окремі повідомлення не впливає.
 - **Кнопки 👍/👎** — окрема відповідь на альбом (sendMediaGroup не має reply_markup); її збій не робить оголошення
-  ненадісланим. Telegram тримає натискання 24 год, тому їх забирає плагін щохвилини + прогін на початку й у кінці. Спершу
-  оцінка в БД, потім offset. Приймаються лише з TELEGRAM_CHAT_ID. У dry-run не опитувати (це той самий бот). Оцінки
+  ненадісланим. Telegram тримає натискання 24 год; їх одразу забирає бот, а без нього — плагін щохвилини + прогін на початку й у кінці.
+  Приймаються з TELEGRAM_CHAT_ID (і від власника — зі старої групи). У dry-run не опитувати (це той самий бот). Оцінки
   нічого не фільтрують. Від 20 оцінених квартир (≥ 5 кожного виду) останні 8+8 ідуть у промпт тексту (`tasteExamples` →
   `prompts/taste.md`): ±1 бал, вердикт — ніколи; заголовків продавця там немає (недовірені дані). Тоді ж підсумок нагадує
   уточнити `criteria.md` — правити його лише за згодою користувача.
@@ -282,4 +303,5 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
   **Автозвірка раз на добу** (рішення користувача): плановий прогін (`RUN_TRIGGER=launchd`, не dry-run) робить її сам,
   якщо `syncDue(meta.sync:last)` — звірки не було або вона старша за 24 год. Ручна кнопка лишається і теж оновлює `sync:last`.
   Разовий аналіз міста — сабагент `.claude/agents/rent-city-scan.md`.
+- **Новий пункт меню бота** — екран і маршрут у `src/menu.ts`; якщо він щось змінює — команда в `schedule.sh` і в `ALLOWED` (`src/actions.ts`).
 - **Нове поле в аналізі** — схема в `schemas.ts` + інструкція в `prompts/*.md` + (за потреби) `buildCaption`.

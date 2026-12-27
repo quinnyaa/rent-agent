@@ -47,6 +47,17 @@ export interface ListingRow {
   requested: number;
 }
 
+export interface RunRow {
+  id: number;
+  started_at: string;
+  finished_at: string | null;
+  seen: number;
+  new_count: number;
+  matched: number;
+  error: string | null;
+  city: string;
+}
+
 export interface PricePoint {
   price: number;
   at: string;
@@ -550,6 +561,22 @@ export class Db {
     return Number(
       this.db.prepare(`UPDATE runs SET finished_at = started_at, error = coalesce(error || '; ', '') || 'перервано' WHERE finished_at IS NULL`).run().changes,
     );
+  }
+
+  /** Останній прогін міста, зокрема той, що ще йде. */
+  lastRun(city: string): RunRow | undefined {
+    return this.db.prepare('SELECT * FROM runs WHERE city = ? ORDER BY id DESC LIMIT 1').get(city) as RunRow | undefined;
+  }
+
+  /** Останній прогін міста, який дійшов до кінця й бачив пошук. Перерваний міг побачити лише частину сайтів — не годиться. */
+  lastFullRun(city: string): RunRow | undefined {
+    return this.db
+      .prepare(`SELECT * FROM runs WHERE city = ? AND finished_at IS NOT NULL AND seen > 0 AND coalesce(error, '') NOT LIKE '%перервано%' ORDER BY id DESC LIMIT 1`)
+      .get(city) as RunRow | undefined;
+  }
+
+  matchedCount(city: string): number {
+    return (this.db.prepare(`SELECT count(*) AS n FROM listings WHERE status IN ('matched', 'notified') AND city = ?`).get(city) as { n: number }).n;
   }
 
   /** Статистика запусків міста після вказаного моменту — для heartbeat. */

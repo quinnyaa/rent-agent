@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CITIES, DEFAULT_CITY } from './cities.ts';
+import { envInt } from './env.ts';
 
 /**
  * Налаштування, які користувач змінює з плагіна SwiftBar / `schedule.sh model|effort …`: файл `<DATA_DIR>/settings.env`
@@ -203,3 +204,6 @@ export function resolveBudget(cityKey: string, file: Record<string, string>, war
   warn(`settings.env ${key}=${JSON.stringify(raw)} — очікується ціле число від ${BUDGET_MIN} до ${BUDGET_MAX}; ігнорую`);
   return undefined;
 }
+
+/** Топ — лише до цієї місячної суми (з енергіями, якщо вони відомі): env TOP_PRICE_MAX > бюджет міста > 800. */
+export const resolveTopPrice = (budget: number | undefined): number => envInt('TOP_PRICE_MAX', budget ?? DEFAULT_BUDGET, 1, 100_000);

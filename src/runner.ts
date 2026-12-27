@@ -1,11 +1,11 @@
 import { rmSync } from 'node:fs';
-import { analyzePhotos, analyzeText, isUnfurnished, type PriceChange } from './analyze/index.ts';
+import { analyzePhotos, analyzeText, type PriceChange } from './analyze/index.ts';
 import { PhotoResultSchema, TextResultSchema, type PhotoResult, type TextResult } from './analyze/schemas.ts';
 import type { City } from './cities.ts';
 import { actualModels, ClaudeAuthError, ClaudeLimitError, claudeAuthFailed, claudeLimitHit } from './claude.ts';
 import { AUTH_HINT, describeProblem, problemLines } from './problems.ts';
 import type { Db, ListingRow } from './db.ts';
-import { duplicateNote, findRepost, findTwin, duplicateOf, isDuplicateNote, twinOutcome, type KnownListing } from './dedup.ts';
+import { duplicateNote, findRepost, findTwin, isDuplicateNote, twinOutcome, type KnownListing } from './dedup.ts';
 import { HttpError } from './http.ts';
 import { downloadPhotos, listPhotos, MAX_PHOTOS, photoDir } from './photos.ts';
 import type { EffortChoice, ModelChoice } from './settings.ts';
@@ -14,9 +14,10 @@ import { appendShortlist } from './shortlist.ts';
 import { syncGone, syncLine, type SyncResult } from './sync.ts';
 import type { Listing, ListingSummary, SourceAdapter } from './sources/types.ts';
 import {
-  buildCaption, escapeHtml, fitsMessage, formatTop, formatWeakList, looksSameFlat, pickPhotos, rankTop, splitMessage, topKey, voteTarget, withinPrice, type Notifier, type RankedListing,
+  buildCaption, escapeHtml, fitsMessage, formatTop, formatWeakList, pickPhotos, rankTop, splitMessage, topKey, voteTarget, type Notifier, type RankedListing,
 } from './telegram.ts';
 import { tasteExamples, tasteReminder } from './feedback.ts';
+import { pickTop, topCandidates } from './top.ts';
 import { NO_PHOTOS, photoRejection, textRejection } from './verdict.ts';
 
 export const MAX_ATTEMPTS = 5;
@@ -151,45 +152,19 @@ export class Runner {
    */
   async topMessage(): Promise<string> {
     if (this.stats.seen === 0) return ''; // пошук не вдався — не знаємо, що ще актуальне
-    const items = this.db.activeMatches(this.startedAt, this.o.city.name).flatMap((row) => {
-      const text = TextResultSchema.safeParse(JSON.parse(row.text_result_json!));
-      const photo = PhotoResultSchema.safeParse(JSON.parse(row.photo_result_json!));
-      if (!text.success || !photo.success) return [];
-      // Надіслані раніше квартири без меблів (до появи цієї вимоги) у топ не беремо
-      return isUnfurnished(text.data, photo.data) ? [] : [{ row, text: text.data, photo: photo.data, history: this.db.priceHistory(row.source, row.id) }];
-    }).filter((item) => withinPrice(item, this.o.topPriceMax));
     // NEW — лише при першій появі в топі: top:seen — усі, хто вже був у надісланому топі
     // (top:last — старий формат, лише попередній топ; беремо як стартовий список). Зберігаємо після успішної відправки.
     const prevRaw = this.db.getMeta('top:seen') ?? this.db.getMeta('top:last');
     const seen = prevRaw ? (JSON.parse(prevRaw) as string[]) : [];
-    const byKey = new Map(items.map((i) => [topKey(i.row), i.row]));
-    /** Ключ квартири: за позначками «дублікат …» доходимо до першого оголошення. */
-    const flatKey = (row: ListingRow) => {
-      const path = [topKey(row)];
-      for (let next = duplicateOf(row); next && !path.includes(next); ) {
-        path.push(next);
-        const twin = byKey.get(next);
-        next = twin && duplicateOf(twin);
-      }
-      return path.at(-1)!;
-    };
-    const shown = new Set<string>();
-    const top: RankedListing[] = [];
-    for (const item of rankTop(items, items.length)) {
-      if (top.length >= TOP_N) break;
-      const { row } = item;
-      if (shown.has(flatKey(row)) || top.some((t) => looksSameFlat(t, item))) continue;
+    const ranked = topCandidates(this.db, this.o.city.name, this.startedAt, this.o.topPriceMax);
+    const top = await pickTop(ranked, TOP_N, async (row) => {
       const source = this.o.sources.find((s) => s.name === row.source);
       // null (не вдалося перевірити) — лишаємо в топі, щоб не викидати через тимчасовий збій
-      const alive = this.openedNow.has(topKey(row)) || !source || (await source.isAlive(row.url)) !== false;
-      if (alive) {
-        shown.add(flatKey(row));
-        top.push(item);
-      } else {
-        if (!this.o.dryRun) this.removeListing(row.source, row.id);
-        log(`топ: ${topKey(row)} більше не відкривається → ${this.o.dryRun ? 'було б видалено (dry-run)' : 'видалено з БД'}, беру наступне`);
-      }
-    }
+      if (this.openedNow.has(topKey(row)) || !source || (await source.isAlive(row.url)) !== false) return true;
+      if (!this.o.dryRun) this.removeListing(row.source, row.id);
+      log(`топ: ${topKey(row)} більше не відкривається → ${this.o.dryRun ? 'було б видалено (dry-run)' : 'видалено з БД'}, беру наступне`);
+      return false;
+    });
     const current = top.map((t) => topKey(t.row));
     this.pendingTopSeen = [...seen.filter((k) => !current.includes(k)), ...current].slice(-TOP_SEEN_MAX);
     return formatTop(top, prevRaw ? new Set(seen) : undefined, { city: this.o.city.name, priceMax: this.o.topPriceMax });

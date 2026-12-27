@@ -15,6 +15,8 @@
 #   scripts/schedule.sh city [poprad|kosice|presov]      — місто пошуку для всіх прогонів (там само); без аргументів — поточне
 #   scripts/schedule.sh budget [місто [сума|default|ask]] — бюджет «до», €/міс., свій для кожного міста (там само);
 #                                                   default — як у src/cities.ts, ask — вікно для введення (плагін)
+#   scripts/schedule.sh bot install|restart|stop|status|uninstall — постійний процес бота (окремий агент com.rentagent.bot);
+#                                                   restart — після зміни коду чи .env; stop діє й після перезавантаження
 set -eu
 LABEL="com.rentagent.poprad"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -128,6 +130,44 @@ on run argv
   return text returned of r
 end run
 OSA
+}
+
+# Бот: KeepAlive перезапускає його після падіння; AbandonProcessGroup — запущені з бота прогони переживають його зупинку.
+# ProcessType не задано навмисно: Background сповільнив би відповіді
+write_bot_plist() {
+  mkdir -p "$DIR/data/logs" "$HOME/Library/LaunchAgents"
+  cat > "$PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$DIR/scripts/bot.sh</string>
+  </array>
+  <key>WorkingDirectory</key><string>$DIR</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>$DIR/data/logs/bot.err.log</string>
+  <key>StandardErrorPath</key><string>$DIR/data/logs/bot.err.log</string>
+</dict>
+</plist>
+PLIST
+}
+
+start_bot() {
+  write_bot_plist
+  unload
+  launchctl enable "$DOMAIN/$LABEL"
+  for _ in 1 2 3; do
+    launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null && return 0
+    sleep 1
+  done
+  launchctl bootstrap "$DOMAIN" "$PLIST"
 }
 
 plist_interval_min() {
@@ -312,6 +352,38 @@ $PROMPT"
     done
     save_setting "$KEY" "$VALUE"
     echo "Бюджет · $NAME: до ${VALUE:-$BASE (типовий)} € — діє з наступного прогону"
+    ;;
+  bot)
+    # Ті самі функції (unload, is_loaded…), але для агента бота; агента прогонів ця гілка не торкається
+    LABEL="com.rentagent.bot"
+    PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+    case "${2:-}" in
+      install) start_bot; echo "Бот встановлено й запущено. Лог: $DIR/data/logs/bot.log" ;;
+      restart)
+        [ -f "$PLIST" ] || { echo "Бот не встановлено: bash scripts/schedule.sh bot install" >&2; exit 1; }
+        start_bot; echo "Бот перезапущено" ;;
+      stop)
+        unload
+        launchctl disable "$DOMAIN/$LABEL"
+        echo "Бот зупинено (діє й після перезавантаження). Запустити: bash scripts/schedule.sh bot restart" ;;
+      status)
+        if is_loaded; then
+          INFO="$(launchctl print "$DOMAIN/$LABEL" 2>/dev/null)"
+          PID="$(printf '%s\n' "$INFO" | sed -n 's/^[[:space:]]*pid = \([0-9]*\)/\1/p' | head -1)"
+          CODE="$(printf '%s\n' "$INFO" | sed -n 's/^[[:space:]]*last exit code = \(.*\)/\1/p' | head -1)"
+          echo "Бот: $([ -n "$PID" ] && echo "працює, PID $PID" || echo "завантажено, але процес не працює")"
+          echo "Код виходу попереднього запуску: ${CODE:-—}"
+        elif [ -f "$PLIST" ]; then echo "Бот: зупинено"
+        else echo "Бот: не встановлено"
+        fi
+        ;;
+      uninstall)
+        unload
+        launchctl enable "$DOMAIN/$LABEL" 2>/dev/null || true
+        rm -f "$PLIST"
+        echo "Бота видалено. Оцінки й посилання далі забирають плагін і прогони" ;;
+      *) echo "Використання: schedule.sh bot install|restart|stop|status|uninstall" >&2; exit 2 ;;
+    esac
     ;;
   *)
     sed -n '2,19p' "$0"; exit 1 ;;

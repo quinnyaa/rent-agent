@@ -1,8 +1,11 @@
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Db } from '../src/db.ts';
-import { collectFeedback, currentChatId, feedbackReport, rememberChatId, type TelegramApi } from '../src/feedback.ts';
+import { feedbackReport } from '../src/feedback.ts';
+import { Menu } from '../src/menu.ts';
 import { TelegramNotifier, voteKeyboard } from '../src/telegram.ts';
+import { currentChatId, rememberChatId, resolveChats, type TelegramApi } from '../src/telegram-api.ts';
+import { collectUpdates } from '../src/updates.ts';
 
 // Файл лише читається й кладеться у форму — вміст не важливий
 const PHOTO = fileURLToPath(import.meta.url);
@@ -23,13 +26,20 @@ afterEach(() => vi.unstubAllGlobals());
 /** Фейковий Telegram: віддає оновлення з offset, пам'ятає решту викликів. */
 function api(updates: { update_id: number }[], fail: string[] = []) {
   const calls: { method: string; body: Record<string, any> }[] = [];
-  const call: TelegramApi = async (method, body) => {
+  const call: TelegramApi = async (method, raw) => {
+    const body = raw as Record<string, any>;
     calls.push({ method, body });
     if (fail.includes(method)) throw new Error('query is too old');
     return method === 'getUpdates' ? updates.filter((u) => u.update_id >= ((body.offset as number) ?? 0)) : true;
   };
   return { call, calls };
 }
+
+/** Як у плагіні й прогоні; чат — група, тож меню тут не діє. */
+const collectFeedback = async (call: TelegramApi, db: Db, chatId: string) => {
+  const menu = new Menu({ api: call, db, chatId, root: '/nowhere', dataDir: '/nowhere', schedule: async () => ({ ok: false, text: '' }) });
+  return (await collectUpdates({ api: call, db, chats: resolveChats(db, { TELEGRAM_CHAT_ID: chatId })!, menu, log: () => {} })).votes;
+};
 
 describe('збір оцінок 👍/👎', () => {
   it('зберігає оцінку зі знімком оголошення, підтверджує й показує на кнопці; вдруге не обробляє', async () => {
