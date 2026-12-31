@@ -165,7 +165,7 @@ The repository ships with the author's setup (Poprad, up to €800). These are t
 |---|---|---|
 | Apartment requirements | `criteria.md` | Your personal file (gitignored). Plain text, re-read on every run. Replace the wishes and the `[TODO: …]` lines. If the file is missing, `criteria.example.md` is used |
 | City, radius, price range | `src/cities.ts` | See below |
-| City | menu-bar icon → **City** (Poprad / Košice / Prešov), or `bash scripts/schedule.sh city poprad\|kosice\|presov` (`data/settings.env`); `--city <key>` / `CITY` env override it | Applies to scheduled and manual runs; Telegram messages name the city |
+| City | menu-bar icon → **City** (Poprad / Košice / Prešov / Liptovský Mikuláš), or `bash scripts/schedule.sh city poprad\|kosice\|presov\|mikulas` (`data/settings.env`); `--city <key>` / `CITY` env override it | Applies to scheduled and manual runs; Telegram messages name the city |
 | Budget, per city | menu-bar icon → **Budget**, or `bash scripts/schedule.sh budget <city> <amount>` | See [Budget](#budget) |
 | Bot token, thresholds | `.env` | Gitignored |
 | Models and effort for text and photos | menu-bar icon or `bash scripts/schedule.sh model\|effort text\|photo <value>` | See [Models](#models) |
@@ -188,7 +188,7 @@ zilina: {
 `hlokalita` is the postal code, `humkreis` the radius in km, `cenaod` / `cenado` the price range. Keep **only** these
 six parameters, in this order — extra ones from the browser URL (`rubriky`, `Submit`, `crp`, `kitx`) break pagination.
 `cenado` is the default cap until you set a [budget](#budget) for the city. Also add the key to the `city` and `budget`
-commands in `scripts/schedule.sh`, and to `CITY_KEYS` / `city_name` in the plugin.
+commands in `scripts/schedule.sh`, to `CITY_KEYS` / `city_name` in the plugin, and to `MENU_CITIES` in `src/actions.ts` (bot menu).
 
 **nehnutelnosti.sk (optional, per city).** Open nehnutelnosti.sk, set the city, *Prenájom*, the categories and the price
 range, and copy the path with the query string from the address bar into the same city entry:
@@ -232,6 +232,7 @@ npm run once -- --model sonnet            # another model for photos, this run o
 npm run once -- --text-model opus         # another model for text, this run only
 npm run once -- --city kosice             # another city (poprad | kosice | presov | mikulas | bratislava)
 npm run once -- --city kosice --digest    # no per-listing messages: only a summary with the top 12
+npm run once -- --city kosice --digest --top 10   # the same with another top size (1–50)
 npm run once -- --recheck 195366854,196650963   # re-analyze these listings from the database
 npm run sync                              # normal run + remove listings that disappeared from the site
 npm run sync -- --dry-run --limit 0       # only show what would be removed
@@ -302,7 +303,12 @@ npm run bot -- uninstall
 
 - **🏆 Top** (`/top`) — pick a city, get its top 10 and then places 11–20. It is built from the database as of the city's last complete
   run, within that city's budget; the sites are not contacted.
-- **📊 Status** (`/status`) — the same information as in the menu bar, plus today's log and `shortlist.md` as files.
+  **🏙 Several cities** ranks two or more cities together as a top 10, 12 or 15. Score = fit + photos + bonuses (as in the usual top)
+  + floor area (1 point per 15 m² above or below 50, at most ±2) − monthly cost. Buttons under the list set how much the price matters:
+  💰 €40, ⚖️ €75 (default) or ✨ €150 per point; unknown utilities count as €60. Every entry shows how its score adds up. Each city keeps
+  its own budget and last run; a city not scanned for over 2 days is marked `⚠️ застаріло`. There are no quotas: a city with fewer than 2 places gets its best apartments listed below the top with
+  their real overall rank. The weights are in `src/telegram.ts` (`MIX_MODES`, `mixScore`).
+- **📊 Status** (`/status`) — the same information as in the menu bar, plus the latest run log and `shortlist.md` as files.
 - **▶️ Run** (`/run`, `/sync`) — start a run or a site sync. A run keeps going even if the bot is restarted.
 - **⚙️ Settings** (`/settings`) — city, budget (presets or any amount), schedule, models and effort. The schedule can't be changed during a run.
 

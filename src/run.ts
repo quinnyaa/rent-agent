@@ -10,10 +10,10 @@ import { envInt, intSetting } from './env.ts';
 import { sleep } from './http.ts';
 import { LinkChecker, linkOptions, linksLock } from './links.ts';
 import { acquireLock, isLocked } from './lock.ts';
-import { actualModelsLine, log, Runner } from './runner.ts';
+import { actualModelsLine, log, Runner, TOP_N } from './runner.ts';
 import { describeChoice, readSettingsFile, resolveBudget, resolveCityKey, resolveEfforts, resolveModels, resolveSonnetId, resolveTopPrice, settingsFile } from './settings.ts';
 import { sources, sourcesFor } from './sources/index.ts';
-import { syncDue } from './sync.ts';
+import { syncDue, syncKey } from './sync.ts';
 import { currentChatId, rememberChatId, telegramApi } from './telegram-api.ts';
 import { ConsoleNotifier, TelegramNotifier, type Notifier } from './telegram.ts';
 import { collectUpdates, updateContext } from './updates.ts';
@@ -27,6 +27,7 @@ const { values: args } = parseArgs({
     'dry-run': { type: 'boolean', default: false },
     limit: { type: 'string' },
     backlog: { type: 'string' },
+    top: { type: 'string' },
     model: { type: 'string' },
     'text-model': { type: 'string' },
     city: { type: 'string' },
@@ -70,6 +71,12 @@ if (Number.isNaN(LIMIT)) {
 const BACKLOG = args.backlog === undefined ? 0 : intSetting('--backlog', args.backlog, NaN, 0, Number.MAX_SAFE_INTEGER);
 if (Number.isNaN(BACKLOG)) {
   console.error('--backlog має бути цілим числом ≥ 0');
+  process.exit(2);
+}
+/** `--top N`: скільки квартир у топі підсумку цього прогону. */
+const TOP = args.top === undefined ? TOP_N : intSetting('--top', args.top, NaN, 1, 50);
+if (Number.isNaN(TOP)) {
+  console.error('--top має бути цілим числом від 1 до 50');
   process.exit(2);
 }
 /** Моделі тексту й фото: CLI > env > data/settings.env (плагін, schedule.sh model) > типові sonnet / haiku. */
@@ -162,7 +169,7 @@ async function main() {
   const notifier: Notifier = !DRY_RUN && token && chatId ? new TelegramNotifier(token, currentChatId(db, chatId), (id) => rememberChatId(db, chatId, id)) : new ConsoleNotifier();
   const runner = new Runner(db, notifier, {
     city: CITY, sources, dataDir: DATA_DIR, shortlist: SHORTLIST, dryRun: DRY_RUN, digest: DIGEST, recheck: RECHECK,
-    models: MODELS, efforts: EFFORTS, photoScoreMin: PHOTO_SCORE_MIN, notifyScoreMin: NOTIFY_SCORE_MIN, topPriceMax: TOP_PRICE_MAX, budget: BUDGET, firstRunLimit: FIRST_RUN_LIMIT, heartbeatHour: HEARTBEAT_HOUR,
+    models: MODELS, efforts: EFFORTS, photoScoreMin: PHOTO_SCORE_MIN, notifyScoreMin: NOTIFY_SCORE_MIN, topPriceMax: TOP_PRICE_MAX, topN: TOP, budget: BUDGET, firstRunLimit: FIRST_RUN_LIMIT, heartbeatHour: HEARTBEAT_HOUR,
   });
   const interrupted = db.markInterrupted();
   if (interrupted) log(`попередніх прогонів без завершення: ${interrupted} — позначено «перервано»`);
@@ -175,7 +182,7 @@ async function main() {
     }
   };
   // Автозвірка раз на добу — лише в планових (launchd) прогонах; ручна --sync працює як раніше
-  const autoSync = SCHEDULED && !SYNC && !DRY_RUN && syncDue(db.getMeta('sync:last'));
+  const autoSync = SCHEDULED && !SYNC && !DRY_RUN && syncDue(db.getMeta(syncKey(CITY.name)));
   // Для плагіна: від цього моменту launchd рахує наступний плановий запуск (ручні прогони таймер не зсувають)
   if (SCHEDULED && !DRY_RUN) db.setMeta('run:last_scheduled', runner.startedAt);
   const how = TRIGGER === 'launchd' ? ', за розкладом' : TRIGGER === 'manual' ? ', вручну' : '';

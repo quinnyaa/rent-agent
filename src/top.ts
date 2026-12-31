@@ -2,7 +2,7 @@ import { isUnfurnished } from './analyze/index.ts';
 import { PhotoResultSchema, TextResultSchema } from './analyze/schemas.ts';
 import type { Db, ListingRow } from './db.ts';
 import { duplicateOf } from './dedup.ts';
-import { looksSameFlat, rankTop, topKey, withinPrice, type RankedListing } from './telegram.ts';
+import { isReserved, looksSameFlat, mixScore, rankTop, topKey, withinPrice, type MixedItem, type MixMode, type RankedListing } from './telegram.ts';
 
 /** Кандидати в топ міста за балами: підхожі, які бачили в пошуку після `since`, з меблями і в межах ціни. */
 export function topCandidates(db: Db, city: string, since: string, priceMax: number): RankedListing[] {
@@ -42,4 +42,31 @@ export async function pickTop(ranked: RankedListing[], n: number, stillThere?: (
     top.push(item);
   }
   return top;
+}
+
+/** Місту, що має в спільному топі менше місць, показуємо найкращі квартири поза топом — разом до стількох. */
+const CITY_MIN = 2;
+
+/**
+ * Спільний топ кількох міст (mixScore), лише з БД. У кожного міста свої межа ціни й останній прогін.
+ * Квот немає: після перших `n` ідуть найкращі з міст, яких у топі мало, зі справжнім загальним місцем.
+ * Та сама квартира на двох сайтах прибирається в межах міста, до злиття: looksSameFlat міст не порівнює.
+ */
+export async function mixedTop(db: Db, cities: { name: string; since: string; priceMax: number }[], n: number, mode: MixMode): Promise<MixedItem[]> {
+  const all: Omit<MixedItem, 'rank'>[] = [];
+  for (const { name, since, priceMax } of cities) {
+    const flats = await pickTop(topCandidates(db, name, since, priceMax), Infinity);
+    all.push(...flats.map((item) => ({ item, score: mixScore(item, priceMax, mode) })));
+  }
+  const reserved = ({ item }: (typeof all)[number]) => Number(isReserved(item.text.extracted));
+  const shown = new Map<string, number>();
+  return all
+    .sort((a, b) => reserved(a) - reserved(b) || b.score.value - a.score.value || b.item.photo.score - a.item.photo.score)
+    .map((x, i) => ({ ...x, rank: i + 1 }))
+    .filter(({ item, rank }) => {
+      const count = shown.get(item.row.city) ?? 0;
+      if (rank > n && count >= CITY_MIN) return false;
+      shown.set(item.row.city, count + 1);
+      return true;
+    });
 }

@@ -21,7 +21,8 @@ const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const DATA_DIR = process.env.DATA_DIR || join(ROOT, 'data');
 const LOG = join(DATA_DIR, 'logs/bot.log');
 const LOG_MAX = 1024 * 1024;
-const POLL_S = 50;
+/** Коротко навмисно: якщо з'єднання мовчки зависло, про нове натискання дізнаємось лише після таймауту цього запиту. */
+const POLL_S = 25;
 const GREETED = 'bot:greeted';
 
 function log(msg: string) {

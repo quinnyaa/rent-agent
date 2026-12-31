@@ -12,7 +12,7 @@
 #   scripts/schedule.sh model [text|photo sonnet|opus|haiku] — модель для тексту/фото (data/settings.env); без аргументів — поточні
 #   scripts/schedule.sh effort [text|photo low|medium|high|xhigh|max|default] — effort для тексту/фото (там само);
 #                                                   default — повернути типове (текст max, фото — на розсуд CLI)
-#   scripts/schedule.sh city [poprad|kosice|presov]      — місто пошуку для всіх прогонів (там само); без аргументів — поточне
+#   scripts/schedule.sh city [poprad|kosice|presov|mikulas] — місто пошуку для всіх прогонів (там само); без аргументів — поточне
 #   scripts/schedule.sh budget [місто [сума|default|ask]] — бюджет «до», €/міс., свій для кожного міста (там само);
 #                                                   default — як у src/cities.ts, ask — вікно для введення (плагін)
 #   scripts/schedule.sh bot install|restart|stop|status|uninstall — постійний процес бота (окремий агент com.rentagent.bot);

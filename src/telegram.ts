@@ -90,6 +90,17 @@ const str = (v: unknown, n = 60): string | null => {
   const t = v.trim();
   return t && !/^(null|n\/a|не вказано)$/i.test(t) ? short(t, n) : null;
 };
+/**
+ * Дата заїзду: «2027-01-11», «20.1.2027», «з 15.12.2026» → «11.01.2027»; сьогоднішня чи минула → «одразу».
+ * Усе інше («січень 2027», «1.3.2027, за домовленістю раніше») лишається словами моделі.
+ */
+export function moveIn(v: unknown, n: number, now = new Date()): string | null {
+  const text = str(v, n);
+  const m = text?.match(/^(?:(?<y>\d{4})-(?<m>\d\d)-(?<d>\d\d)|(?:з )?(?<d2>\d{1,2})\. ?(?<m2>\d{1,2})\. ?(?<y2>\d{4}))$/)?.groups;
+  if (!m) return text;
+  const [year, month, day] = [m.y ?? m.y2, m.m ?? m.m2, m.d ?? m.d2].map((p) => p.padStart(2, '0'));
+  return `${year}-${month}-${day}` <= now.toLocaleDateString('sv-SE') ? 'одразу' : `${day}.${month}.${year}`;
+}
 const yesNo = (v: unknown) => ({ true: 'є', false: 'немає', null: NA })[String(bool(v)) as 'true' | 'false' | 'null'];
 const FURNISHED: Record<string, string> = { yes: 'повністю', partly: 'частково', no: 'без меблів' };
 const LANDLORD: Record<string, string> = { owner: 'власник', agency: 'агенція' };
@@ -139,7 +150,7 @@ export function factLines(row: ListingRow, ex: Extracted, seen?: Seen, history?:
     `💶 ${priceLine(row, ex)}`,
     priceTrail(history),
     `💰 Застава: ${deposit !== null ? `${deposit} €` : NA}`,
-    `📅 Заїзд: ${str(ex.available_from, 30) ?? NA} · термін: ${str(ex.min_term, 30) ?? NA}`,
+    `📅 Заїзд: ${moveIn(ex.available_from, 30) ?? NA} · термін: ${str(ex.min_term, 30) ?? NA}`,
     `🔥 Опалення: ${str(ex.heating) ?? NA}`,
     `♨️ Підлогове опалення: ${yesNo(ex.floor_heating)}`,
     `🍽 Посудомийка: ${yesNoSeen(ex, seen, 'dishwasher')}`,
@@ -278,7 +289,8 @@ export class TelegramNotifier implements Notifier {
         attempt--;
         continue;
       }
-      if (res.status >= 500 && attempt < NETWORK_RETRIES) {
+      // IMAGE_PROCESS_FAILED — збій на боці Telegram: ті самі фото вдруге проходять (2026-12-12), а чекати наступного прогону — до доби й довше
+      if ((res.status >= 500 || json.description?.includes('IMAGE_PROCESS_FAILED')) && attempt < NETWORK_RETRIES) {
         await sleep(attempt * 10_000);
         continue;
       }
@@ -388,6 +400,37 @@ export const withinPrice = ({ row, text }: Pick<RankedListing, 'row' | 'text'>, 
   return (total ?? rent ?? 0) <= max;
 };
 
+/** Спільний топ кількох міст: скільки € на місяць важать як 1 бал — що менше, то важливіша ціна. Режим обирають у боті. */
+export const MIX_MODES = {
+  price: { label: '💰 Дешевше', eurPerPoint: 40 },
+  balance: { label: '⚖️ Баланс', eurPerPoint: 75 },
+  quality: { label: '✨ Якість', eurPerPoint: 150 },
+} as const;
+export type MixMode = keyof typeof MIX_MODES;
+/** Енергії невідомі: лише для порівняння додаємо цю суму (у більшості оголошень, де про них сказано, вони вже в ціні). */
+export const ENERGIES_GUESS = 60;
+/** Площа: +1 бал за кожні 15 м² понад 50 (і навпаки), у межах ±2. fit_score від площі практично не залежить (кореляція 0.02 на реальній БД). */
+const AREA_BASE = 50;
+const AREA_PER_POINT = 15;
+const AREA_MAX = 2;
+
+export interface MixScore {
+  quality: number;
+  area: number;
+  /** Скільки балів «з'їдає» місячна ціна. */
+  price: number;
+  value: number;
+}
+/** Бал спільного топу: topScore + площа − ціна в абсолютних €, тож міста порівнюються напряму. Ціни немає — рахуємо як `priceMax`. */
+export function mixScore(item: RankedListing, priceMax: number, mode: MixMode): MixScore {
+  const { rent, total } = monthlySums(item.row, item.text.extracted);
+  const m2 = num(item.text.extracted.area_m2);
+  const quality = topScore(item);
+  const area = m2 === null ? 0 : Math.max(-AREA_MAX, Math.min(AREA_MAX, (m2 - AREA_BASE) / AREA_PER_POINT));
+  const price = (total ?? (rent !== null ? rent + ENERGIES_GUESS : priceMax)) / MIX_MODES[mode].eurPerPoint;
+  return { quality, area, price, value: quality + area - price };
+}
+
 /** Ціна за місяць коротко: «690 €», «550 € + енергії ?». */
 function monthlyPrice(row: ListingRow, ex: Extracted): string {
   const { rent, total } = monthlySums(row, ex);
@@ -439,7 +482,7 @@ export function splitMessage(html: string): string[] {
 const TOP_LEGEND = '♨️ підлогове · 🍽 посудомийка · 🧺 пральна · 🌿 балкон · 🚗 паркування · ⭐ вимоги/фото';
 
 /** Один рядок топу чи списку: посилання в заголовку, під ним ціна, меблі, значки й оцінки, далі заїзд і застава. */
-function listEntry({ row, text, photo, history }: RankedListing, n: number, isNew = false): string {
+function listEntry({ row, text, photo, history }: RankedListing, n: number, isNew = false, city?: string): string {
   const ex = text.extracted;
   const trail = priceTrail(history);
   const cheaper = !trail && row.price_changed && row.price_prev !== null && row.price !== null && row.price < row.price_prev;
@@ -459,10 +502,10 @@ function listEntry({ row, text, photo, history }: RankedListing, n: number, isNe
     `⭐ ${fit(text)}/${photo.score}`,
     photo.ai_photos === 'yes' ? '🤖 фото ШІ' : photo.ai_photos === 'maybe' ? '🤖 фото ШІ?' : null,
   ].filter(Boolean).join(' · ');
-  const from = str(ex.available_from, 25);
+  const from = moveIn(ex.available_from, 25);
   const deposit = num(ex.deposit_eur);
   const terms = `📅 ${from ? escapeHtml(from) : 'заїзд ?'} · 💰 застава ${deposit !== null ? `${deposit} €` : '?'}${trail ? ` · ${trail.replace('Ціна: ', '')}` : ''}`;
-  return `${n}. ${isNew ? '<b>NEW</b> ' : ''}<a href="${escapeHtml(row.url)}">${escapeHtml(roomsTitle(row, ex))}</a> · ${escapeHtml(row.source)}\n      ${details}\n      ${terms}`;
+  return `${n}. ${isNew ? '<b>NEW</b> ' : ''}${city ? `📍 ${escapeHtml(city)} · ` : ''}<a href="${escapeHtml(row.url)}">${escapeHtml(roomsTitle(row, ex))}</a> · ${escapeHtml(row.source)}\n      ${details}\n      ${terms}`;
 }
 
 /**
@@ -510,4 +553,43 @@ export function formatTop(items: RankedListing[], seenIds?: Set<string>, opts: T
     ? `🏆 <b>Топ-${items.length} зараз${scope}</b>`
     : `🏆 <b>${offset ? `Топ, місця ${offset + 1}–${offset + items.length}` : `Топ-${items.length}`}${scope}</b> · станом на ${escapeHtml(opts.asOf)}`;
   return `${title} (за вимогами і фото, без ціни)\n<i>${TOP_LEGEND}${opts.asOf === undefined ? ' · NEW — вперше в топі' : ''}</i>\n\n${entries.join('\n\n')}`;
+}
+
+/** Місто в шапці спільного топу; `asOf: null` — повних прогонів ще не було, у топі його немає. */
+export interface MixedCity {
+  name: string;
+  priceMax: number;
+  asOf: string | null;
+  /** Дані давні: після них могли з'явитись нові квартири, а частина цих — зникнути. */
+  stale: boolean;
+  /** Скільки квартир міста потрапило в топ. */
+  count: number;
+}
+/** Квартира спільного топу; `rank` — справжнє місце серед усіх квартир вибраних міст. */
+export interface MixedItem {
+  item: RankedListing;
+  score: MixScore;
+  rank: number;
+}
+const points = (n: number) => n.toFixed(1).replace('.', ',');
+function scoreLine({ quality, area, price, value }: MixScore): string {
+  const m2 = Math.abs(area) < 0.05 ? '' : ` ${area > 0 ? '+' : '−'} ${points(Math.abs(area))} площа`;
+  return `🧮 <b>${points(value)}</b> = ${quality} якість${m2} − ${points(price)} ціна`;
+}
+/** Спільний топ кількох міст (лише на вимогу). Місця після `size` — блок «поза топом»: найкращі з міст, яких у топі мало. */
+export function formatMixedTop(items: MixedItem[], cities: MixedCity[], { size, total, mode }: { size: number; total: number; mode: MixMode }): string {
+  const entry = ({ item, score, rank }: MixedItem) => `${listEntry(item, rank, false, item.row.city)}\n      ${scoreLine(score)}`;
+  const top = items.filter((i) => i.rank <= size);
+  const outside = items.filter((i) => i.rank > size);
+  const range = top.length && top.length < total ? `, місця ${top[0].rank}–${top.at(-1)!.rank}` : '';
+  const scope = cities.map((c) =>
+    c.asOf === null
+      ? `📍 ${escapeHtml(c.name)}: прогонів ще не було`
+      : `📍 ${escapeHtml(c.name)} до ${c.priceMax} € — у топі ${c.count} · станом на ${escapeHtml(c.asOf)}${c.stale ? ' ⚠️ застаріло' : ''}`,
+  );
+  return [
+    [`🏆 <b>Спільний топ-${total}${range}</b> · ${MIX_MODES[mode].label}: ${MIX_MODES[mode].eurPerPoint} € = 1 бал`, ...scope, `<i>${TOP_LEGEND}</i>`].join('\n'),
+    ...top.map(entry),
+    ...(outside.length ? ['➕ <b>Поза топом: найкращі з міст, яких у ньому мало</b> (номер — справжнє місце)', ...outside.map(entry)] : []),
+  ].join('\n\n');
 }

@@ -48,7 +48,7 @@ src/updates.ts          ЄДИНИЙ обробник оновлень Telegram 
 src/menu.ts             клас Menu: команди, нижня клавіатура, inline-екрани, дії, топ на вимогу
 src/actions.ts          білий список дій → schedule.sh (`scheduleRunner`), чисте оточення дочірніх процесів, startLinkCheck
 src/status.ts           «📊 Стан» (те саме, що в плагіні), розбір `schedule.sh status`
-src/top.ts              topCandidates / pickTop: відбір і ранжування топу, спільні для прогону й бота
+src/top.ts              topCandidates / pickTop: відбір і ранжування топу, спільні для прогону й бота; mixedTop — топ кількох міст за ціною–якістю (бот)
 src/telegram-api.ts     telegramApi (один виклик, TelegramError), backoffMs, ID чатів (currentChatId, resolveChats)
 src/telegram.ts         TelegramNotifier (одна черга, спільна пауза після 429) / ConsoleNotifier, buildCaption (≤1024 симв.: блок фактів factLines + плюси/мінуси), pickPhotos, rankTop, formatTop
 src/shortlist.ts        дописує підхожі в shortlist.md
@@ -73,7 +73,7 @@ scripts/schedule.sh     керування launchd-агентом com.rentagent.
                         enable/disable/status/install/uninstall; run-now і sync — run.sh у фоні повз launchd (RUN_TRIGGER=manual);
                         model text|photo sonnet|opus|haiku і effort text|photo low…max|default — пишуть data/settings.env атомарно
 scripts/bot.sh          процес бота; керування — `schedule.sh bot install|restart|stop|status|uninstall`; лог data/logs/bot.log (до 1 МБ + .old)
-scripts/feedback.sh     перевіряє посилання з чату, а без бота ще й забирає оновлення; запускають плагін (щохвилини) і бот (data/feedback.lock, data/links.lock)
+scripts/feedback.sh     перевіряє посилання з чату, а без бота ще й забирає оновлення; запускають плагін (щохвилини, лише коли бот не працює — `launchctl print`) і бот (data/feedback.lock, data/links.lock)
 scripts/claude-login.sh `claude auth login` для кнопки «Увійти в Claude…» у плагіні
 scripts/swiftbar/       плагін рядка меню; читає data/rent.db, data/run.lock, data/settings.env, data/schedule.loaded і логи;
                         підменю «Місто», «Бюджет», «Розклад», «Модель тексту», «Effort тексту», «Модель фото», «Effort фото»
@@ -166,7 +166,12 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
   Розклад не змінюється, поки йде прогін: `schedule.sh disable` сам цього не перевіряє. Дочірні процеси — з `childEnv()`, не з `process.env`:
   бот пам'ятає `.env` від свого старту. `detached` + `AbandonProcessGroup` — щоб прогін пережив бота (перевірено 2026-12-27).
 - **Після зміни коду чи `.env`** — `schedule.sh bot restart`: на відміну від прогонів, бот читає їх лише на старті (`settings.env` — щоразу).
-- **Топ на вимогу** — лише з БД, за `lastFullRun` міста (завершений, `seen > 0`, не перерваний); `top:seen` не пише, інакше в підсумку зникли б NEW.
+- **Топ на вимогу** — лише з БД, за `lastFullRun` міста (завершений, `seen > 0`, не перерваний; якщо пошук якогось сайту впав — попередній без такого збою, коли він є); `top:seen` не пише, інакше в підсумку зникли б NEW.
+- **Спільний топ кількох міст** (`mixedTop`, кнопка «Кілька міст разом»; вимога користувача: дешевше — краще, але гнучко): `mixScore` = `topScore` +
+  площа (±1 за 15 м² від 50, до ±2; `fit_score` від неї не залежить) − ціна / €-за-бал режиму (`MIX_MODES`: 40 / 75 типово / 150). Ціна — в абсолютних €,
+  без нормалізації по місту. Невідомі енергії = +60 € лише для порівняння. Квот немає: місто з < 2 місцями — у блоці «поза топом» зі справжнім
+  місцем. Бюджет і `lastFullRun` — свої в кожного міста (прогін старший за 2 доби — «⚠️ застаріло»); дублікати прибираються в межах міста, до злиття. Топ одного міста й підсумок
+  прогону — без ціни й площі. Вибір живе в `callback_data` (`m:mix:poprad,kosice:12:сторінка:режим`), у БД не пишеться.
 - `callback_data` меню — з префіксом `m:` (оцінки — `v:`), до 64 байтів; нову кнопку обійде тест «кожна кнопка кожного екрана».
 - **Група → супергрупа:** ID чату змінюється; `TelegramNotifier` бере новий із `migrate_to_chat_id`, повторює виклик і зберігає в
   `meta.telegram:chat:<старий>`. Чинний ID — лише через `currentChatId`, не напряму з env.
@@ -262,7 +267,7 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
   У dry-run ці мітки не записуються.
 - Підпис Telegram ≤ 1024 символів (тест).
 - Підпис = блок фактів (`factLines`: опалення, підлогове опалення, посудомийка, пральна, меблі, кондиціонер, балкон, поверх, паркування —
-  застава, заїзд і термін — завжди, «не вказано» якщо невідомо; тварини/хто здає/історія ціни — лише якщо відомі; другий рядок «🗓 На сайті з …» —
+  застава, заїзд і термін — завжди, «не вказано» якщо невідомо; точну дату заїзду зводить до одного вигляду `moveIn`, минула — «одразу»; тварини/хто здає/історія ціни — лише якщо відомі; другий рядок «🗓 На сайті з …» —
   `posted_date`, якщо є) + плюси/мінуси. При перевищенні ліміту
   скорочуються опис і плюси/мінуси, факти — ніколи. `dishwasher`/`floor_heating`/`washing_machine`/`balcony`/`parking` у старих записах відсутні.
 - `PhotoResult.seen` (`dishwasher`/`washing_machine`/`air_conditioning`/`balcony`: `true` або `null`, у старих записах немає) —
@@ -293,15 +298,15 @@ data/                   (gitignored) rent.db, photos/, logs/, run.lock, settings
 - **Фільтр пошуку / нове місто** — `bazosQuery` у `src/cities.ts` (канонічна форма без `rubriky`/`Submit`/`crp`/`kitx`,
   інакше ламаються сторінки 2+) і, за бажання, `nehnutelnostiPath` (шлях із query з адресного рядка, без `page=` і `order=`;
   фільтр користувача — категорії, ціни — не «чистити») та `zoznamrealitQuery`; вибір — `--city <key>` > env `CITY` > `CITY` у `data/settings.env` (плагін, `schedule.sh city`) > poprad (`resolveCityKey`);
-  у плагіні — лише міста з `CITY_KEYS` (poprad, kosice, presov), запити плагіна до БД ідуть по обраному місту. Назва міста є в
-  кожному повідомленні Telegram (підпис `📍`, підсумок, топ, heartbeat, алерти). `--digest` — без поштучних повідомлень, лише підсумок з топ-12.
+  у плагіні — лише міста з `CITY_KEYS` (poprad, kosice, presov, mikulas; у боті — `MENU_CITIES`), запити плагіна до БД ідуть по обраному місту. Назва міста є в
+  кожному повідомленні Telegram (підпис `📍`, підсумок, топ, heartbeat, алерти). `--digest` — без поштучних повідомлень, лише підсумок з топ-12 (`--top N` — інший розмір топу).
   `--recheck id1,id2` — примусово прогнати заново оголошення з БД (без кешу фото), навіть якщо їх немає в пошуку.
   `--sync` — звірка з сайтом (вручну: `npm run sync`, `schedule.sh sync`, кнопка плагіна): після звичайного прогону
   кожен запис міста з `last_seen` < початку прогону перевіряється через `isAlive`; `false` → `removeListing`,
   `true`/`null` → лишається. Не виконується, якщо пошук упав; у dry-run не видаляє. Результат — рядок у підсумку
-  Telegram і `meta.sync:last` (JSON `{at, checked, removed, alive, unknown}`, читає плагін).
+  Telegram і `meta.sync:last:<місто>` (`syncKey`; JSON `{at, checked, removed, alive, unknown}`, читає плагін).
   **Автозвірка раз на добу** (рішення користувача): плановий прогін (`RUN_TRIGGER=launchd`, не dry-run) робить її сам,
-  якщо `syncDue(meta.sync:last)` — звірки не було або вона старша за 24 год. Ручна кнопка лишається і теж оновлює `sync:last`.
+  якщо `syncDue(meta.sync:last:<місто>)` — звірки цього міста не було або вона старша за 24 год. Ручна кнопка лишається і теж оновлює цей ключ.
   Разовий аналіз міста — сабагент `.claude/agents/rent-city-scan.md`.
 - **Новий пункт меню бота** — екран і маршрут у `src/menu.ts`; якщо він щось змінює — команда в `schedule.sh` і в `ALLOWED` (`src/actions.ts`).
 - **Нове поле в аналізі** — схема в `schemas.ts` + інструкція в `prompts/*.md` + (за потреби) `buildCaption`.

@@ -34,7 +34,7 @@ export const telegramApi = (token: string): TelegramApi => {
         return {};
       })) as typeof json;
     } catch (err) {
-      throw new Error(`Telegram ${method}: ${(err as Error).message}`);
+      throw new Error(`Telegram ${method}: ${(err as Error).message}`, { cause: err });
     }
     if (!json.ok) throw new TelegramError(`Telegram ${method}: ${res.status} ${json.description ?? ''}`, res.status, json.parameters?.retry_after);
     return json.result;
@@ -44,7 +44,9 @@ export const telegramApi = (token: string): TelegramApi => {
       return await call(method, body, opts);
     } catch (err) {
       // getUpdates чекає сам цикл опитування (backoffMs)
-      const wait = err instanceof TelegramError && err.status === 429 ? (err.retryAfter ?? 5) : Infinity;
+      let wait = err instanceof TelegramError && err.status === 429 ? (err.retryAfter ?? 5) : Infinity;
+      // Обрив зв'язку: offset уже зсунуто, без повтору натискання лишилось би без відповіді. Після таймауту — ні: запит міг дійти, вийшов би дубль
+      if (!(err instanceof TelegramError) && ((err as Error).cause as Error | undefined)?.name === 'TypeError') wait = 1;
       if (method === 'getUpdates' || wait > MAX_FLOOD_WAIT_S) throw err;
       await sleep((wait + 1) * 1000);
       return call(method, body, opts);

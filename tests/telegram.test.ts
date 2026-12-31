@@ -69,4 +69,12 @@ describe('TelegramNotifier: одна черга і спільна пауза (б
     expect(await settled([tg.sendMessage('a'), tg.sendMessage('b')])).toEqual(['rejected', 'fulfilled']);
     expect(s.calls).toHaveLength(4);
   });
+
+  it('Telegram не зміг обробити фото — пробує ще раз одразу; інша відмова 400 — ні', async () => {
+    const bad = (description: string) => Response.json({ ok: false, description }, { status: 400 });
+    const s = server((n) => (n === 1 ? bad('Bad Request: failed to send message #1 with the error message "IMAGE_PROCESS_FAILED"') : n === 2 ? ok() : bad('Bad Request: chat not found')));
+    const tg = new TelegramNotifier('t', 'c');
+    expect(await settled([tg.sendListing('a', [PHOTO]), tg.sendMessage('b')])).toEqual(['fulfilled', 'rejected']);
+    expect(s.calls).toHaveLength(3);
+  });
 });

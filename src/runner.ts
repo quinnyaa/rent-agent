@@ -11,7 +11,7 @@ import { downloadPhotos, listPhotos, MAX_PHOTOS, photoDir } from './photos.ts';
 import type { EffortChoice, ModelChoice } from './settings.ts';
 import { describeChoice } from './settings.ts';
 import { appendShortlist } from './shortlist.ts';
-import { syncGone, syncLine, type SyncResult } from './sync.ts';
+import { syncGone, syncKey, syncLine, type SyncResult } from './sync.ts';
 import type { Listing, ListingSummary, SourceAdapter } from './sources/types.ts';
 import {
   buildCaption, escapeHtml, fitsMessage, formatTop, formatWeakList, pickPhotos, rankTop, splitMessage, topKey, voteTarget, type Notifier, type RankedListing,
@@ -22,7 +22,7 @@ import { NO_PHOTOS, photoRejection, textRejection } from './verdict.ts';
 
 export const MAX_ATTEMPTS = 5;
 const ALERT_COOLDOWN_MS = 6 * 3600_000;
-const TOP_N = 12;
+export const TOP_N = 12;
 /** Скільки ключів пам'ятати в meta.top:seen (найстаріші витісняються). */
 const TOP_SEEN_MAX = 2000;
 
@@ -50,6 +50,8 @@ export interface RunnerOptions {
   notifyScoreMin: number;
   /** Дорожчі за цю місячну суму в топ не потрапляють (окремі повідомлення й список від цього не залежать). */
   topPriceMax: number;
+  /** Скільки квартир у топі підсумку (`--top N`); не задано — TOP_N. */
+  topN?: number;
   /** Бюджет «до» для {{budget}} у критеріях; не задано — DEFAULT_BUDGET. Пошук обмежує `city` (withBudget у run.ts). */
   budget?: number;
   firstRunLimit: number;
@@ -123,7 +125,7 @@ export class Runner {
       log,
     });
     log(syncLine(this.syncResult, this.o.dryRun));
-    if (!this.o.dryRun) this.db.setMeta('sync:last', JSON.stringify({ at: new Date().toISOString(), ...this.syncResult }));
+    if (!this.o.dryRun) this.db.setMeta(syncKey(this.o.city.name), JSON.stringify({ at: new Date().toISOString(), ...this.syncResult }));
   }
 
   /** Запускає відправку у фоні; дочекатись усіх — settle(). */
@@ -157,7 +159,7 @@ export class Runner {
     const prevRaw = this.db.getMeta('top:seen') ?? this.db.getMeta('top:last');
     const seen = prevRaw ? (JSON.parse(prevRaw) as string[]) : [];
     const ranked = topCandidates(this.db, this.o.city.name, this.startedAt, this.o.topPriceMax);
-    const top = await pickTop(ranked, TOP_N, async (row) => {
+    const top = await pickTop(ranked, this.o.topN ?? TOP_N, async (row) => {
       const source = this.o.sources.find((s) => s.name === row.source);
       // null (не вдалося перевірити) — лишаємо в топі, щоб не викидати через тимчасовий збій
       if (this.openedNow.has(topKey(row)) || !source || (await source.isAlive(row.url)) !== false) return true;
@@ -655,10 +657,14 @@ export class Runner {
     if (now.getHours() < this.o.heartbeatHour || this.db.getMeta('heartbeat') === today) return;
     const since = new Date(now.getTime() - 24 * 3600_000).toISOString();
     const st = this.db.runStatsSince(since, this.o.city.name);
-    await this.notifier.sendMessage(
-      `💓 rent-agent · ${this.o.city.name} за добу: запусків ${st.runs}, перевірено ${st.seen}, нових ${st.new_count}, підхожих ${st.matched}` +
-        (st.errors ? `, з помилками ${st.errors}` : ''),
-    );
+    try {
+      await this.notifier.sendMessage(
+        `💓 rent-agent · ${this.o.city.name} за добу: запусків ${st.runs}, перевірено ${st.seen}, нових ${st.new_count}, підхожих ${st.matched}` +
+          (st.errors ? `, з помилками ${st.errors}` : ''),
+      );
+    } catch (err) {
+      return log(`не вдалося надіслати heartbeat: ${(err as Error).message}`);
+    }
     if (!this.o.dryRun) this.db.setMeta('heartbeat', today);
   }
 }

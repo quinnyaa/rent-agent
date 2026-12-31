@@ -8,6 +8,7 @@ import { Db } from '../src/db.ts';
 import { photoDir } from '../src/photos.ts';
 import { Runner, type RunnerOptions } from '../src/runner.ts';
 import type { Listing, ListingSummary, SourceAdapter } from '../src/sources/types.ts';
+import { syncDue, syncKey } from '../src/sync.ts';
 import { looksSameFlat, type Notifier } from '../src/telegram.ts';
 
 // Runner без мережі й Claude: аналіз і завантаження фото підмінені, решта (БД, черга, підсумок) — справжня
@@ -116,6 +117,26 @@ beforeEach(() => {
   vi.spyOn(console, 'log').mockImplementation(() => {});
 });
 afterEach(() => vi.restoreAllMocks());
+
+describe('heartbeat і звірка', () => {
+  it('heartbeat без мережі не валить прогін і не вважається надісланим', async () => {
+    const send = vi.spyOn(notifier, 'sendMessage').mockRejectedValueOnce(new Error('fetch failed'));
+    const runner = makeRunner(source([]), { heartbeatHour: 0 });
+    await runner.heartbeat();
+    expect(db.getMeta('heartbeat')).toBeUndefined();
+    await runner.heartbeat();
+    await runner.heartbeat();
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+  it('остання звірка — своя в кожного міста: інше місто не вважається звіреним', async () => {
+    const src = source([card('1')]);
+    const runner = makeRunner(src);
+    await runner.processAll([src], Infinity);
+    await runner.sync();
+    expect(syncDue(db.getMeta(syncKey('Košice')))).toBe(false);
+    expect(syncDue(db.getMeta(syncKey('Poprad')))).toBe(true);
+  });
+});
 
 describe('досилання підхожих (баг 1)', () => {
   it('досилає matched навіть зі старим notified_at', async () => {
@@ -567,8 +588,8 @@ describe('пам\'ять про видалені', () => {
 describe('спільний топ з усіх сайтів', () => {
   const two = (a: ListingSummary[], b: ListingSummary[]) => [source(a), source(b, { name: 'nehnutelnosti' })];
   const neh = (id: string, over: Partial<ListingSummary> = {}) => card(id, { source: 'nehnutelnosti', ...over });
-  const go = async (srcs: SourceAdapter[], scores: Record<string, number> = {}) => {
-    const runner = makeRunner(srcs);
+  const go = async (srcs: SourceAdapter[], scores: Record<string, number> = {}, over: Partial<RunnerOptions> = {}) => {
+    const runner = makeRunner(srcs, over);
     await runner.processAll(srcs, Infinity);
     for (const [id, score] of Object.entries(scores)) {
       const src = db.get('bazos', id) ? 'bazos' : 'nehnutelnosti';
@@ -590,6 +611,11 @@ describe('спільний топ з усіх сайтів', () => {
     const [msg] = await go(two(many('b', card), many('n', neh)));
     expect(msg).toContain('Топ-12 зараз');
     expect(ids(msg)).toHaveLength(12);
+  });
+  it('--top N: у топі не більше N', async () => {
+    const [msg] = await go(two(Array.from({ length: 5 }, (_, i) => card(`b${i}`)), [neh('n1')]), {}, { topN: 3 });
+    expect(msg).toContain('Топ-3 зараз');
+    expect(ids(msg)).toHaveLength(3);
   });
   it('різні тексти, але ті самі ціна, кімнати, площа й вулиця — один раз у топі; окремі повідомлення обидва', async () => {
     analyzed.extracted = { rooms: 2, area_m2: 46, district_or_street: 'Dlhé Hony' };

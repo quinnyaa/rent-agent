@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { buildTextPrompt, enforceMustHave, fillTemplate, isUnfurnished } from '../src/analyze/index.ts';
 import { PhotoResultSchema, TextResultSchema, type PhotoResult, type TextResult } from '../src/analyze/schemas.ts';
 import { extractJson } from '../src/claude.ts';
@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Db, type ListingRow } from '../src/db.ts';
 import type { ListingSummary } from '../src/sources/types.ts';
-import { buildCaption, DISHWASHER_BONUS, formatTop, splitMessage, fitsMessage, pickPhotos, priceTrail, rankTop, topScore } from '../src/telegram.ts';
+import { buildCaption, DISHWASHER_BONUS, formatTop, splitMessage, fitsMessage, moveIn, pickPhotos, priceTrail, rankTop, topScore } from '../src/telegram.ts';
 import { AUTO_SYNC_INTERVAL_MS, syncDue, syncGone, syncLine } from '../src/sync.ts';
 import { duplicateNote, findTwin, isDuplicateNote, MIN_FINGERPRINT, textFingerprint, twinOutcome } from '../src/dedup.ts';
 
@@ -510,9 +510,21 @@ describe('зарезервовані (баг 7)', () => {
 describe('заїзд, застава й історія цін у повідомленнях', () => {
   const day = 86_400_000;
   const at = (d: number) => new Date(Date.UTC(2026, 11, 1) + d * day).toISOString();
+  it('дата заїзду — в одному форматі, минула й сьогоднішня — «одразу», решта — словами моделі', () => {
+    const show = (v: unknown) => moveIn(v, 30, new Date(2026, 11, 31, 23, 30));
+    expect(['2027-01-11', '20.1.2027', '1. 2. 2027', 'з 15.01.2027'].map(show)).toEqual(['11.01.2027', '20.01.2027', '01.02.2027', '15.01.2027']);
+    expect(['2026-09-05', '1.12.2026', '31.12.2026', 'з 30.09.2026'].map(show)).toEqual(Array(4).fill('одразу'));
+    for (const v of ['січень 2027', '2027-01', '1.12', 'до 6.1.2027', '1.3.2027, за домовленістю']) expect(show(v)).toBe(v);
+    expect(show(null)).toBeNull();
+  });
   it('підпис і топ показують заїзд, термін і заставу', () => {
-    expect(buildCaption(row, text, photo)).toContain('📅 Заїзд: 1.12.2026 · термін: не вказано');
-    expect(formatTop([{ row, text, photo }])).toContain('📅 1.12.2026 · 💰 застава 1100 €');
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 20) });
+    try {
+      expect(buildCaption(row, text, photo)).toContain('📅 Заїзд: 01.12.2026 · термін: не вказано');
+      expect(formatTop([{ row, text, photo }])).toContain('📅 01.12.2026 · 💰 застава 1100 €');
+    } finally {
+      vi.useRealTimers();
+    }
     const none = { ...text, extracted: { ...text.extracted, available_from: null, deposit_eur: null } };
     expect(formatTop([{ row, text: none, photo }])).toContain('📅 заїзд ? · 💰 застава ?');
   });

@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { City } from './cities.ts';
 import type { Db } from './db.ts';
 import { isLocked } from './lock.ts';
+import { syncKey } from './sync.ts';
 import { escapeHtml } from './telegram.ts';
 
 /** Те саме, що показує плагін SwiftBar, для «📊 Стан» у чаті. */
@@ -82,7 +83,7 @@ export function statusText(db: Db, city: City, schedule: ScheduleState, dataDir:
   const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const today = db.runStatsSince(midnight.toISOString(), city.name);
   lines.push('', `☀️ Сьогодні: запусків ${today.runs} · нових ${today.new_count} · підхожих ${today.matched}`, `⭐ Всього підхожих: ${db.matchedCount(city.name)}`);
-  const sync = db.getMeta('sync:last');
+  const sync = db.getMeta(syncKey(city.name));
   if (sync) {
     const { at, removed } = JSON.parse(sync) as { at: string; removed?: number };
     lines.push(`🧹 Остання звірка: ${when(at, now)} · видалено ${removed ?? 0}`);

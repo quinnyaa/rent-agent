@@ -48,12 +48,15 @@ export async function syncGone(rows: ListingRow[], { isAlive, remove, dryRun = f
   return result;
 }
 
+/** Остання звірка — своя в кожного міста: звірка Попрада нічого не каже про записи Кошиць. Ключ читає й плагін SwiftBar. */
+export const syncKey = (city: string) => `sync:last:${city}`;
+
 /** Як часто плановий (launchd) прогін сам робить звірку. */
 export const AUTO_SYNC_INTERVAL_MS = 24 * 3600_000;
 
 /**
- * Чи пора плановому прогону робити звірку: `meta.sync:last` (JSON `{at, …}`) відсутній, зіпсований, без `at`
- * або старший за `intervalMs`. Ручна звірка (`--sync`) теж оновлює `sync:last`, тож після неї автозвірка чекає добу.
+ * Чи пора плановому прогону робити звірку: `meta[syncKey(місто)]` (JSON `{at, …}`) відсутній, зіпсований, без `at`
+ * або старший за `intervalMs`. Ручна звірка (`--sync`) теж його оновлює, тож після неї автозвірка чекає добу.
  */
 export function syncDue(lastRaw: string | undefined, now: Date = new Date(), intervalMs = AUTO_SYNC_INTERVAL_MS): boolean {
   if (!lastRaw) return true;

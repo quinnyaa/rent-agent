@@ -47,7 +47,7 @@ export const CITIES: Record<string, City> = {
   mikulas: {
     key: 'mikulas',
     name: 'Liptovský Mikuláš',
-    bazosQuery: '?hledat=&hlokalita=03101&humkreis=5&cenaod=&cenado=700&order=',
+    bazosQuery: '?hledat=&hlokalita=03101&humkreis=10&cenaod=400&cenado=700&order=',
   },
   bratislava: {
     key: 'bratislava',

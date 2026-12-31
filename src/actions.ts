@@ -6,7 +6,7 @@ import { BUDGET_MAX, BUDGET_MIN, EFFORTS, MODELS } from './settings.ts';
  * Дії з чату — лише через scripts/schedule.sh і лише з цього списку: довільний текст із Telegram в аргументи не потрапляє
  * (єдине змінне значення — сума бюджету, ціле в межах). `budget … ask` немає навмисно: це вікно на екрані Mac.
  */
-export const MENU_CITIES = ['poprad', 'kosice', 'presov'] as const;
+export const MENU_CITIES = ['poprad', 'kosice', 'presov', 'mikulas'] as const;
 export const INTERVALS = ['60', '180', '300', '1440'] as const;
 
 export const validBudget = (s: string): boolean => /^[1-9]\d{2,4}$/.test(s) && Number(s) >= BUDGET_MIN && Number(s) <= BUDGET_MAX;

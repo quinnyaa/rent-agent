@@ -568,10 +568,14 @@ export class Db {
     return this.db.prepare('SELECT * FROM runs WHERE city = ? ORDER BY id DESC LIMIT 1').get(city) as RunRow | undefined;
   }
 
-  /** Останній прогін міста, який дійшов до кінця й бачив пошук. Перерваний міг побачити лише частину сайтів — не годиться. */
+  /**
+   * Останній прогін міста, який дійшов до кінця й бачив пошук. Перерваний міг побачити лише частину сайтів — не годиться.
+   * Пошук одного з сайтів упав (тексти помилок — Runner.collect) → краще попередній прогін: за цим квартири того сайту зникли б із топу.
+   */
   lastFullRun(city: string): RunRow | undefined {
     return this.db
-      .prepare(`SELECT * FROM runs WHERE city = ? AND finished_at IS NOT NULL AND seen > 0 AND coalesce(error, '') NOT LIKE '%перервано%' ORDER BY id DESC LIMIT 1`)
+      .prepare(`SELECT * FROM runs WHERE city = ? AND finished_at IS NOT NULL AND seen > 0 AND coalesce(error, '') NOT LIKE '%перервано%'
+           ORDER BY coalesce(error, '') LIKE '% пошук: %' OR coalesce(error, '') LIKE '%: 0 оголошень%', id DESC LIMIT 1`)
       .get(city) as RunRow | undefined;
   }
 

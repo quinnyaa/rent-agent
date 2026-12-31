@@ -41,8 +41,10 @@ fi
 
 # --- Оцінки 👍/👎 і посилання на оголошення з чату ---
 # Telegram тримає натискання лише добу, а прогони бувають раз на кілька днів — тому забираємо щохвилини, у фоні.
-# Завжди: посилання можуть кинути будь-коли. Паралельні запуски розводять data/feedback.lock і data/links.lock.
-if [ -s "$DB" ]; then
+# Лише коли бот не працює: він робить те саме сам, і зайвий запуск node щохвилини ні до чого. Питаємо launchd, а не PID
+# з data/feedback.lock: після перезавантаження той може дістатись чужому процесу, і оцінки ніхто б не забирав.
+# Паралельні запуски розводять data/feedback.lock і data/links.lock.
+if [ -s "$DB" ] && ! /bin/launchctl print "$DOMAIN/com.rentagent.bot" 2>/dev/null | /usr/bin/grep -Eq '^[[:space:]]*state = running'; then
   # Вивід перенаправлено повністю: SwiftBar чекає, доки хтось тримає stdout плагіна
   /usr/bin/nohup /bin/bash "$REPO/scripts/feedback.sh" </dev/null >/dev/null 2>&1 &
 fi
@@ -94,12 +96,13 @@ PHOTO_MODEL="$(setting PHOTO_MODEL haiku "sonnet opus haiku")"
 TEXT_EFFORT="$(setting TEXT_EFFORT max "$EFFORTS")"
 PHOTO_EFFORT="$(setting PHOTO_EFFORT default "$EFFORTS")" # default — run.ts не передає --effort, рівень обирає CLI
 # Місто пошуку: ключ як у src/cities.ts; назва — як у listings.city / runs.city (для запитів до БД)
-CITY_KEYS="poprad kosice presov"
+CITY_KEYS="poprad kosice presov mikulas"
 CITY="$(setting CITY poprad "$CITY_KEYS")"
 city_name() {
   case "$1" in
     kosice) echo "Košice" ;;
     presov) echo "Prešov" ;;
+    mikulas) echo "Liptovský Mikuláš" ;;
     *) echo "Poprad" ;;
   esac
 }
@@ -146,8 +149,8 @@ if [ -s "$DB" ]; then
            (SELECT count(*) FROM listings WHERE status IN ('matched', 'notified') AND city = '${CITY_NAME}'),
            coalesce((SELECT strftime('%d.%m %H:%M', value, 'localtime') FROM meta
                      WHERE key = 'claude:auth_failed' AND value != ''), ''),
-           coalesce((SELECT strftime('%d.%m %H:%M', json_extract(value, '$.at'), 'localtime') FROM meta WHERE key = 'sync:last'), ''),
-           coalesce((SELECT json_extract(value, '$.removed') FROM meta WHERE key = 'sync:last'), ''),
+           coalesce((SELECT strftime('%d.%m %H:%M', json_extract(value, '$.at'), 'localtime') FROM meta WHERE key = 'sync:last:${CITY_NAME}'), ''),
+           coalesce((SELECT json_extract(value, '$.removed') FROM meta WHERE key = 'sync:last:${CITY_NAME}'), ''),
            CASE WHEN length(l.error) > 80 THEN substr(replace(replace(l.error, char(10), ' '), '|', '¦'), 1, 79) || '…'
                 ELSE replace(replace(l.error, char(10), ' '), '|', '¦') END
     FROM last l, n;" 2>/dev/null)"

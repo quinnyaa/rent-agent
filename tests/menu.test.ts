@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -132,12 +132,12 @@ describe('порядок offset', () => {
 describe('білий список дій', () => {
   it('пропускає лише відомі команди з відомими значеннями', () => {
     for (const ok of [['run-now'], ['interval', '180'], ['budget', 'kosice', '750'], ['budget', 'poprad', 'default'], ['model', 'text', 'opus'], ['effort', 'photo', 'default']]) expect(isAllowed(ok), ok.join()).toBe(true);
-    for (const no of [['uninstall'], ['bot', 'stop'], ['interval', '5'], ['interval'], ['budget', 'kosice', 'ask'], ['budget', 'kosice', '750; rm'], ['city', 'mikulas'], ['model', 'text', 'gpt'], ['run-now', '--sync'], ['toString'], []]) {
+    for (const no of [['uninstall'], ['bot', 'stop'], ['interval', '5'], ['interval'], ['budget', 'kosice', 'ask'], ['budget', 'kosice', '750; rm'], ['city', 'bratislava'], ['model', 'text', 'gpt'], ['run-now', '--sync'], ['toString'], []]) {
       expect(isAllowed(no), no.join()).toBe(false);
     }
   });
   it('підроблена кнопка до schedule.sh не доходить', async () => {
-    await run(press('m:sch:5'), press('m:city:mikulas'), press('m:mod:text:gpt'), press('m:go:uninstall'), press('m:bud:kosice:99999'), press('m:щось'));
+    await run(press('m:sch:5'), press('m:city:bratislava'), press('m:mod:text:gpt'), press('m:go:uninstall'), press('m:bud:kosice:99999'), press('m:щось'));
     expect(commands).toEqual([]);
     expect(of('answerCallbackQuery')).toHaveLength(6);
     expect(await scheduleRunner('/nowhere')('uninstall')).toMatchObject({ ok: false });
@@ -217,6 +217,16 @@ describe('меню', () => {
     await run(press('m:set'));
     expect(of('sendMessage')).toHaveLength(1);
   });
+  it('лог — за останній день із прогонами, не лише сьогоднішній; інші файли папки не беруться', async () => {
+    await run(press('m:log'));
+    expect(toast().text).toContain('ще немає');
+    mkdirSync(join(dataDir, 'logs'));
+    await run(press('m:log'));
+    expect(toast().text).toContain('ще немає');
+    for (const f of ['2026-12-28.log', '2026-12-30.log', 'bot.log', 'feedback.log']) writeFileSync(join(dataDir, 'logs', f), 'x');
+    await run(press('m:log'));
+    expect((of('sendDocument')[0] as FormData).get('document')).toMatchObject({ name: '2026-12-30.log' });
+  });
   it('файли: лог документом, відсутній — пояснення', async () => {
     await run(press('m:sl'));
     expect(toast().text).toContain('порожній');
@@ -280,6 +290,13 @@ describe('топ на вимогу', () => {
     expect(place()).toEqual([11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
     expect(db.getMeta('top:seen')).toBe('["bazos:1"]');
   });
+  it('друга сторінка, коли квартир стало не більше десяти, — перша, а не «немає»', async () => {
+    finished('Košice');
+    for (let i = 1; i <= 3; i++) add(String(i));
+    await run(press('m:top:kosice:1'));
+    expect(place()).toEqual([1, 2, 3]);
+    expect(buttons().map((b) => b.callback_data)).toContain('m:top:kosice:0');
+  });
   it('бюджет — цього міста; без меблів і дорожчі не показуються', async () => {
     writeFileSync(join(dataDir, 'settings.env'), 'CITY=poprad\nBUDGET_KOSICE=650\nBUDGET_POPRAD=2000\n');
     finished('Košice');
@@ -290,11 +307,162 @@ describe('топ на вимогу', () => {
     expect(place()).toEqual([1]);
     expect(shown().text).toContain('до 650 €');
   });
+  describe('спільний топ кількох міст', () => {
+    const order = () => [...shown().text.matchAll(/x\/(\w+)"/g)].map((m) => m[1]);
+
+    it('перемикачі міст: типово — ті, де були прогони; одне місто — звичайний топ, жодного — без кнопок топу', async () => {
+      finished('Košice');
+      finished('Poprad');
+      const ticked = () => buttons().filter((b) => b.text.startsWith('✓')).map((b) => b.text.slice(2));
+      const tap = (name: string) => run(press(buttons().find((b) => b.text.endsWith(name))!.callback_data));
+      await run(press('m:mix'));
+      expect(ticked()).toEqual(['Poprad', 'Košice']);
+      expect(buttons().filter((b) => b.text.includes('Топ-')).map((b) => b.callback_data)).toEqual(['10', '12', '15'].map((n) => `m:mix:poprad,kosice:${n}`));
+      await tap('Mikuláš');
+      expect(ticked()).toEqual(['Poprad', 'Košice', 'Liptovský Mikuláš']);
+      await tap('Mikuláš');
+      await tap('Poprad');
+      expect(buttons().find((b) => b.text.includes('🏆'))!.callback_data).toBe('m:top:kosice');
+      await tap('✓ Košice');
+      expect(ticked()).toEqual([]);
+      expect(buttons().some((b) => b.text.includes('🏆'))).toBe(false);
+    });
+    it('режим змінює вагу ціни; без режиму в кнопці — баланс; невідомі енергії — не перевага; бал розписано', async () => {
+      finished('Košice');
+      finished('Poprad');
+      const known = (total: number, fit: number) => ({ fit_score: fit, extracted: { ...text.extracted, total_monthly_eur: total } });
+      add('better', 'Košice', 700, known(700, 9));
+      add('cheaper', 'Poprad', 600, known(600, 8));
+      add('unknown', 'Poprad', 580, { fit_score: 8 });
+      await run(press('m:mix:poprad,kosice:10'));
+      expect(order()).toEqual(['cheaper', 'better', 'unknown']); // 16−600/75 > 17−700/75 > 16−(580+60)/75
+      expect(shown().text).toContain('📍 Košice · <a');
+      expect(shown().text).toContain('580 € + енергії ?');
+      expect(shown().text).toContain('🧮 <b>8,0</b> = 16 якість − 8,0 ціна');
+      expect(buttons().filter((b) => b.text.startsWith('✓')).map((b) => b.text)).toEqual(['✓ ⚖️ Баланс']);
+      await run(press(buttons().find((b) => b.text.includes('Якість'))!.callback_data));
+      expect(order()).toEqual(['better', 'cheaper', 'unknown']);
+      await run(press('m:mix:poprad,kosice:10:0:price'));
+      expect(order()).toEqual(['cheaper', 'unknown', 'better']);
+    });
+    it('більша площа за ту саму ціну — вище, але не більше ніж на 2 бали; невідома — нейтрально', async () => {
+      finished('Košice');
+      finished('Poprad');
+      const area = (area_m2: number | null) => ({ extracted: { ...text.extracted, area_m2 } });
+      add('small', 'Košice', 600, area(42));
+      add('none', 'Košice', 600, area(null));
+      add('big', 'Poprad', 600, area(65));
+      add('huge', 'Poprad', 600, area(500));
+      await run(press('m:mix:poprad,kosice:10'));
+      expect(order()).toEqual(['huge', 'big', 'none', 'small']);
+      expect(shown().text).toContain('+ 2,0 площа');
+      expect(shown().text).toContain('− 0,5 площа');
+    });
+    it('місто без місць у топі — окремим блоком зі справжнім загальним місцем', async () => {
+      finished('Košice');
+      finished('Poprad');
+      for (let i = 1; i <= 12; i++) add(`p${i}`, 'Poprad', 400);
+      for (let i = 1; i <= 3; i++) add(`k${i}`, 'Košice', 700 + i);
+      await run(press('m:mix:poprad,kosice:10'));
+      const [top, outside] = shown().text.split('Поза топом');
+      expect(top).toContain('Košice до 800 € — у топі 0');
+      expect(top).not.toContain('x/k');
+      expect(outside).toMatch(/\n13\. [^]*x\/k1"[^]*\n14\. [^]*x\/k2"/);
+      expect(outside).not.toMatch(/x\/k3|x\/p/);
+    });
+    it('свої бюджет і прогін у кожного міста; місто без прогонів названо; top:seen і мережа не чіпаються', async () => {
+      vi.stubGlobal('fetch', () => { throw new Error('мережа'); });
+      writeFileSync(join(dataDir, 'settings.env'), 'BUDGET_KOSICE=650\nBUDGET_POPRAD=750\n');
+      db.setMeta('top:seen', '["bazos:1"]');
+      add('stale', 'Poprad');
+      await new Promise((r) => setTimeout(r, 5));
+      finished('Košice');
+      finished('Poprad');
+      add('k700', 'Košice', 700);
+      add('k600', 'Košice', 600);
+      add('p700', 'Poprad', 700);
+      await run(press('m:mix:poprad,kosice,presov:12'));
+      expect(order()).toEqual(['k600', 'p700']);
+      expect(shown().text).toMatch(/Poprad до 750 € — у топі 1 ·[^]*Košice до 650 € — у топі 1 ·[^]*Prešov: прогонів ще не було/);
+      expect(db.getMeta('top:seen')).toBe('["bazos:1"]');
+    });
+    it('місто, яке не оновлювалось понад дві доби, позначено', async () => {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 11, 28, 10) });
+      try {
+        finished('Košice');
+        vi.setSystemTime(new Date(2026, 11, 30, 9));
+        finished('Poprad');
+        await run(press('m:mix:poprad,kosice:10'));
+        expect(shown().text).not.toContain('застаріло');
+        vi.setSystemTime(new Date(2026, 11, 30, 11));
+        await run(press('m:mix:poprad,kosice:10'));
+        expect(shown().text.split('\n').filter((l: string) => l.includes('застаріло'))).toEqual([expect.stringContaining('Košice')]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+    it('однакові за описом квартири з різних міст і сайтів — різні; зарезервована — остання', async () => {
+      finished('Košice');
+      finished('Poprad');
+      const same = { extracted: { ...text.extracted, area_m2: 50, district_or_street: 'centrum' } };
+      add('k', 'Košice', 600, same);
+      add('r', 'Košice', 300, { extracted: { ...text.extracted, reserved: true } });
+      db.insertSummary({ source: 'nehnutelnosti', id: 'p', url: 'https://x/p', title: 'Byt', price: 600, priceText: '600 €', location: '', date: null, isTop: false }, 'new', 'Poprad');
+      db.saveTextResult('nehnutelnosti', 'p', { ...text, ...same });
+      db.savePhotoResult('nehnutelnosti', 'p', photo);
+      db.setStatus('nehnutelnosti', 'p', 'notified');
+      await run(press('m:mix:poprad,kosice:10'));
+      expect(order().slice(0, 2).sort()).toEqual(['k', 'p']);
+      expect(order()[2]).toBe('r');
+    });
+    it('розмір — рівно стільки; задовгий топ — двома сторінками, а не хвостом окремим повідомленням', async () => {
+      finished('Košice');
+      finished('Poprad');
+      for (let i = 1; i <= 20; i++) add(`a${i}`, i % 2 ? 'Košice' : 'Poprad');
+      await run(press('m:mix:poprad,kosice:15'));
+      expect(place()).toHaveLength(15);
+      const long = { extracted: { ...text.extracted, rooms: null, area_m2: 50, district_or_street: 'y'.repeat(35), available_from: 'z'.repeat(25), deposit_eur: 1000, parking: 'je' } };
+      for (let i = 1; i <= 15; i++) {
+        add(`l${i}`, 'Košice', 400, long);
+        const card = { source: 'bazos', id: `l${i}`, url: `https://x/l${i}`, title: 'Byt '.repeat(20), location: '', date: null, isTop: false };
+        for (const price of [430, 420, 410, 400]) db.touch({ ...card, price, priceText: `${price} €` }, db.get('bazos', card.id)!);
+        db.setStatus('bazos', `l${i}`, 'notified');
+      }
+      calls = [];
+      await run(press('m:mix:poprad,kosice:15'));
+      expect(place()).toHaveLength(10);
+      expect(of('sendMessage')).toHaveLength(0);
+      await run(press(buttons().find((b) => b.text.includes('ще 7'))!.callback_data));
+      expect(place()).toEqual([11, 12, 13, 14, 15, 16, 17]);
+      expect(shown().text).toMatch(/місця 11–15[^]*Поза топом/);
+      expect(of('sendMessage')).toHaveLength(0);
+    });
+    it('нічого підхожого — пояснення; підроблені місто й розмір не діють', async () => {
+      await run(press('m:mix:poprad,kosice:10'));
+      expect(shown().text).toContain('Підхожих квартир немає');
+      for (const bad of ['m:mix:poprad,bratislava:10', 'm:mix:poprad,kosice:500', 'm:mix:-:10', 'm:mix:toString', 'm:mix:poprad,kosice:10:0:toString']) {
+        await run(press(bad));
+        expect(toast().text, bad).toContain('не діє');
+      }
+    });
+  });
   it('перерваний прогін не рахується: бере останній повний', () => {
     finished('Košice');
     finished('Košice', { seen: 3, newCount: 0, matched: 0 }, 'перервано (SIGTERM)');
     db.startRun('Košice');
     expect(db.lastFullRun('Košice')?.id).toBe(1);
+  });
+  it('пошук одного сайту впав — його квартири з топу не зникають; кращого прогону немає — годиться й такий', async () => {
+    finished('Košice', undefined, 'bazos пошук: fetch failed');
+    expect(db.lastFullRun('Košice')?.id).toBe(1);
+    finished('Košice', undefined, 'помилка Claude (текст): ліміт ×2');
+    add('1');
+    await new Promise((r) => setTimeout(r, 5));
+    finished('Košice', undefined, 'bazos пошук: fetch failed');
+    finished('Košice', undefined, 'bazos: 0 оголошень');
+    expect(db.lastFullRun('Košice')?.id).toBe(2);
+    await run(press('m:top:kosice'));
+    expect(place()).toEqual([1]);
   });
 });
 
@@ -303,6 +471,11 @@ describe('стан', () => {
     expect(parseSchedule(ON)).toEqual({ state: 'on', intervalMin: 180, exitCode: 0, jobRunning: false });
     expect(parseSchedule('Стан: вимкнено')).toMatchObject({ state: 'off', intervalMin: null });
     expect(parseSchedule('Стан: не завантажено (є plist)')).toMatchObject({ state: 'missing' });
+  });
+  it('остання звірка — лише цього міста', () => {
+    db.setMeta('sync:last:Poprad', JSON.stringify({ at: new Date().toISOString(), removed: 35 }));
+    expect(statusText(db, CITIES.poprad, parseSchedule(ON), dataDir)).toContain('видалено 35');
+    expect(statusText(db, CITIES.kosice, parseSchedule(ON), dataDir)).not.toContain('звірка');
   });
   it('наступний — від останнього планового або завантаження агента; помилка й вхід у Claude видно', () => {
     const now = new Date(2026, 11, 27, 12, 0);
@@ -349,6 +522,29 @@ describe('lock, пауза, Telegram API', () => {
     expect(backoffMs(new TelegramError('', 429, 9), 1)).toBe(10_000);
     expect(backoffMs(new TelegramError('', 401), 1)).toBe(300_000);
     expect(backoffMs(new TelegramError('', 409), 2)).toBe(4000);
+  });
+  it('обрив зв’язку — одна повторна спроба; після таймауту повтору немає (міг би бути дубль); getUpdates повторює сам бот', async () => {
+    vi.useFakeTimers();
+    let n = 0;
+    let error: Error = new TypeError('fetch failed');
+    vi.stubGlobal('fetch', async () => {
+      if (++n % 2) throw error;
+      return Response.json({ ok: true, result: 'є' });
+    });
+    const call = async (method: string) => {
+      n = 0;
+      const got = telegramApi('t')(method, {}).catch((e: Error) => e.message);
+      await vi.runAllTimersAsync();
+      return [await got, n];
+    };
+    try {
+      expect(await call('editMessageText')).toEqual(['є', 2]);
+      expect(await call('getUpdates')).toEqual(['Telegram getUpdates: fetch failed', 1]);
+      error = new DOMException('timeout', 'TimeoutError');
+      expect(await call('sendMessage')).toEqual(['Telegram sendMessage: timeout', 1]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
   it('помилка несе статус і retry_after, але не токен', async () => {
     vi.stubGlobal('fetch', async () => Response.json({ ok: false, description: 'Too Many', parameters: { retry_after: 99 } }, { status: 429 }));
